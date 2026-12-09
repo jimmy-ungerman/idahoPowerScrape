@@ -551,7 +551,7 @@ func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Locat
 		// The service charge goes on the first hour of the billing month. A
 		// first import that starts mid-month gets none for that part-month.
 		if t.Day() == 1 && t.Hour() == 0 {
-			cost += monthlyServiceCharge
+			cost += serviceCharge()
 		}
 		sum += cost
 		stats = append(stats, importStat{Start: t.UTC().Format(time.RFC3339), State: sum, Sum: sum})

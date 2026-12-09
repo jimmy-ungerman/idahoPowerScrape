@@ -14,10 +14,20 @@ var (
 	summerCents   = [3]float64{12.1195, 13.2995, 14.6185}
 	nonSummerCent = [3]float64{9.9332, 10.4305, 11.0052}
 
-	// Annual cost adjustments, charged on every kWh in every tier.
-	adjustmentCents = 0.5392 + 0.0330 // power cost + fixed cost
+	// Per-kWh charges on every kWh in every tier, in cents: the power cost
+	// adjustment (0.5392) and fixed cost adjustment (0.0330) from the pricing
+	// page, the Idaho kWh tax (0.0922) and the BPA credit (-0.0308). The last
+	// two are not on the page; they were fitted from the Nov 3 and Dec 3 2026 bills
+	// and reproduce every line to the cent.
+	adjustmentCents = 0.5392 + 0.0330 + 0.0922 - 0.0308
 
-	// monthlyServiceCharge is billed once per billing month, in dollars.
+	// energyEfficiencyRate is the Energy Efficiency Services rider, a share of
+	// the service charge plus the tiered energy charge (not of the adjustments).
+	// Also fitted from the two bills.
+	energyEfficiencyRate = 0.0235
+
+	// monthlyServiceCharge is billed once per billing month, in dollars,
+	// before the energy efficiency rider.
 	monthlyServiceCharge = 15.00
 )
 
@@ -26,8 +36,8 @@ func isSummer(m time.Month) bool { return m >= time.June && m <= time.September 
 
 // energyCost returns the dollars for kwh used in a month after before kWh had
 // already been used that month. Usage that crosses a tier boundary is split.
-// It covers the tiered energy charge and the per-kWh adjustments, not the
-// service charge, taxes or other riders.
+// It covers the tiered energy charge with its energy efficiency rider and the
+// per-kWh adjustments, tax and credit, but not the service charge.
 func energyCost(m time.Month, before, kwh float64) float64 {
 	if kwh <= 0 {
 		return 0
@@ -40,15 +50,18 @@ func energyCost(m time.Month, before, kwh float64) float64 {
 		cents = summerCents
 	}
 	bounds := [3]float64{tierLimitsKWh[0], tierLimitsKWh[1], math.Inf(1)}
-	var total float64
+	var tiered float64
 	lo, hi := before, before+kwh
 	floor := 0.0
 	for i, top := range bounds {
 		a, b := math.Max(lo, floor), math.Min(hi, top)
 		if b > a {
-			total += (b - a) * (cents[i] + adjustmentCents)
+			tiered += (b - a) * cents[i]
 		}
 		floor = top
 	}
-	return total / 100
+	return (tiered*(1+energyEfficiencyRate) + kwh*adjustmentCents) / 100
 }
+
+// serviceCharge is the monthly service charge with its energy efficiency rider.
+func serviceCharge() float64 { return monthlyServiceCharge * (1 + energyEfficiencyRate) }

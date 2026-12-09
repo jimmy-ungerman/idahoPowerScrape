@@ -93,13 +93,15 @@ so each hour is priced at the tier the month-to-date total had reached:
 
 - Tier 1 up to 800 kWh, tier 2 to 2,000 kWh, tier 3 above, with separate summer (June-September)
   and non-summer prices. A tier-crossing hour is split.
-- The Power Cost and Fixed Cost adjustments are added to every kWh.
-- The $15.00 service charge lands on the first hour of each calendar month. The first import of a
-  part-month does not get one.
-- Not included: taxes, the Energy Efficiency Rider, BPA credits and other riders, so the total
-  runs a little below the bill.
-- Months are calendar months, not your meter-read cycle, so the tier reset can differ from the bill
-  by a few days.
+- Added to every kWh: the Power Cost (0.5392¢) and Fixed Cost (0.0330¢) adjustments, the Idaho kWh
+  tax (0.0922¢) and the BPA credit (-0.0308¢). The Energy Efficiency Services rider (2.35%) applies
+  to the service charge plus the tiered energy. The tax, credit and rider rates are not published on
+  the pricing page; they were fitted from the Nov 3 and Dec 3 2026 bills, whose totals the cost
+  reproduces within a cent.
+- The $15.00 service charge (plus its rider) lands on the first hour of each calendar month. The
+  first import of a part-month does not get one.
+- Months are calendar months, not your meter-read cycle (reads fall around the 1st but vary), so
+  the tier reset can differ from the bill by a few days.
 
 In **Settings → Dashboards → Energy**, edit the grid consumption entry, choose **Use an entity
 tracking the total costs** and pick **Idaho Power grid cost**. Home Assistant's currency must be USD.
