@@ -237,7 +237,7 @@ type importStat struct {
 // statMeta is the part of Home Assistant's statistics metadata we check.
 type statMeta struct {
 	StatisticID string `json:"statistic_id"`
-	Unit        string `json:"unit_of_measurement"`
+	Unit        string `json:"statistics_unit_of_measurement"` // the stored unit
 	HasSum      bool   `json:"has_sum"`
 }
 

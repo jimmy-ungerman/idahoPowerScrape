@@ -74,7 +74,7 @@ How it behaves:
   use) and fails. Raise `LOOKBACK_DAYS` (max 31) to cover the gap, or, if it is larger, set a new
   `HA_STATISTIC_ID` to start a separate series and keep the old one.
 - **Late hours.** If an hour in the middle of the fetched window is still unpublished, later hours
-  wait until it arrives so none is skipped. Gaps older than 72 hours are treated as permanent.
+  wait until it arrives so none is skipped. Gaps older than 72 hours are treated as permanent. With the import enabled the lookback is at least 5 days so held-back hours stay in the window.
 - **Safety checks.** The importer refuses an existing statistic that isn't a kWh sum, never
   follows redirects, and confirms the newest hour is visible in Home Assistant before reporting
   success. `http://` URLs are only allowed for loopback hosts unless `HA_ALLOW_INSECURE=true`.

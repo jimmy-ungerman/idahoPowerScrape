@@ -133,10 +133,21 @@ func poll(ctx context.Context, cycle func() bool) {
 		} else {
 			failures++
 		}
+		delay := nextDelay(failures)
+		if failures == 0 {
+			// A retry may have reused an older scrape; keep the poll cadence
+			// anchored to when the portal was last read.
+			cache.RLock()
+			age := time.Since(cache.updatedAt)
+			cache.RUnlock()
+			if d := pollInterval - age; d < delay {
+				delay = max(d, retryDelays[0])
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(nextDelay(failures)):
+		case <-time.After(delay):
 		}
 	}
 }
@@ -336,6 +347,11 @@ func main() {
 	if importer == nil {
 		log.Println("HA_URL is unset; not importing into Home Assistant")
 	} else {
+		// Readings held back behind a late hour must stay in the fetched window
+		// until the gap fills or expires.
+		if min := int(gapGrace/(24*time.Hour)) + 2; days < min {
+			days = min
+		}
 		log.Printf("importing into Home Assistant as %s", importer.statisticID)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

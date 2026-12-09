@@ -107,7 +107,7 @@ func (f *fakeHA) serve(w http.ResponseWriter, r *http.Request) {
 			res := []map[string]any{}
 			for _, sid := range msg["statistic_ids"].([]any) {
 				if u, ok := f.units[sid.(string)]; ok {
-					res = append(res, map[string]any{"statistic_id": sid, "unit_of_measurement": u, "has_sum": true})
+					res = append(res, map[string]any{"statistic_id": sid, "statistics_unit_of_measurement": u, "has_sum": true})
 				}
 			}
 			reply(res)
