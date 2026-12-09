@@ -39,6 +39,12 @@ var cache struct {
 	importErr string
 	// importedAt is when the last import succeeded.
 	importedAt time.Time
+
+	// mtdKWh is the kWh stored in Home Assistant for mtdMonth ("2006-01") as of
+	// mtdAt. Unset until the first successful import.
+	mtdKWh   float64
+	mtdMonth string
+	mtdAt    time.Time
 }
 
 func listenPort() string {
@@ -112,6 +118,11 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	err := importer.Import(ictx, u)
+	var mtd float64
+	var mtdMonth string
+	if err == nil {
+		mtd, mtdMonth, err = importer.MonthToDate(ictx, u, time.Now())
+	}
 
 	cache.Lock()
 	defer cache.Unlock()
@@ -122,6 +133,7 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 	}
 	cache.importErr = ""
 	cache.importedAt = time.Now().UTC()
+	cache.mtdKWh, cache.mtdMonth, cache.mtdAt = mtd, mtdMonth, cache.importedAt
 	return true
 }
 
@@ -207,6 +219,12 @@ func usageHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !cache.importedAt.IsZero() {
 		body["ha_imported_at"] = cache.importedAt
+	}
+	if cache.mtdMonth != "" {
+		// Where the month's tier stands, as stored in Home Assistant. Consumers
+		// must ignore it once month_to_date_month is not the current month.
+		body["month_to_date_kwh"] = cache.mtdKWh
+		body["month_to_date_month"] = cache.mtdMonth
 	}
 	json.NewEncoder(w).Encode(body)
 }
@@ -309,6 +327,7 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("/usage", usageHandler)
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/health/scrape", scrapeHealthHandler)
+	mux.HandleFunc("/metrics", metricsHandler)
 	return mux
 }
 

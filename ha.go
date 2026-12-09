@@ -368,6 +368,34 @@ func (h *haImporter) Import(ctx context.Context, u *Usage) error {
 	return h.importCost(ctx, hc, loc, readings)
 }
 
+// MonthToDate returns the kWh stored in Home Assistant for the local calendar
+// month containing now, and that month as "2006-01". It lets other systems know
+// where the month's tier stands without reading statistics themselves.
+func (h *haImporter) MonthToDate(ctx context.Context, u *Usage, now time.Time) (float64, string, error) {
+	loc, err := time.LoadLocation(u.Timezone)
+	if err != nil {
+		return 0, "", fmt.Errorf("timezone %q: %w", u.Timezone, err)
+	}
+	now = now.In(loc)
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
+	hc, err := h.connect(ctx)
+	if err != nil {
+		return 0, "", err
+	}
+	defer hc.close()
+	changes, err := hc.hourlyChanges(ctx, h.statisticID, monthStart)
+	if err != nil {
+		return 0, "", fmt.Errorf("read month-to-date: %w", err)
+	}
+	var total float64
+	for start, kwh := range changes {
+		if !time.UnixMilli(start).Before(monthStart) {
+			total += kwh
+		}
+	}
+	return total, monthStart.Format("2006-01"), nil
+}
+
 // importConsumption adds the kWh hours Home Assistant doesn't have yet.
 func (h *haImporter) importConsumption(ctx context.Context, hc *haConn, readings []Reading) error {
 	meta, err := hc.metadata(ctx, h.statisticID)

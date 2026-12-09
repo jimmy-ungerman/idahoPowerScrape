@@ -465,3 +465,30 @@ func TestCycleReportsImportFailure(t *testing.T) {
 		t.Errorf("import state not cleared: %q %v", cache.importErr, cache.importedAt)
 	}
 }
+
+func TestCyclePublishesMonthToDate(t *testing.T) {
+	resetCache(t)
+	t.Setenv("API_TOKEN", "secret")
+	_, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	now := time.Now()
+	// Two hours already this month, in the zone the usage is reported in.
+	loc, _ := time.LoadLocation("America/Denver")
+	monthStart := time.Date(now.In(loc).Year(), now.In(loc).Month(), 1, 0, 0, 0, 0, loc)
+	scrape := func() (*Usage, error) {
+		return &Usage{Readings: hours(monthStart.UTC(), 2, 3), Timezone: "America/Denver"}, nil
+	}
+	if !cycle(context.Background(), scrape, h) {
+		t.Fatal("cycle failed")
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/usage", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	usageHandler(rec, req)
+	var body map[string]any
+	json.NewDecoder(rec.Body).Decode(&body)
+	if body["month_to_date_kwh"] != 5.0 || body["month_to_date_month"] != monthStart.Format("2006-01") {
+		t.Errorf("month-to-date in /usage = %v for %v", body["month_to_date_kwh"], body["month_to_date_month"])
+	}
+}

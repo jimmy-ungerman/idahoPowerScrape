@@ -1,0 +1,53 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// metricsHandler serves Prometheus text-format metrics about the scrape and
+// import. It is unauthenticated like /health: it exposes only success flags, timestamps
+// and the month-to-date total, never hourly readings or error text.
+func metricsHandler(w http.ResponseWriter, r *http.Request) {
+	cache.RLock()
+	scrapeOK := cache.err == "" && cache.data != nil && len(cache.data.Readings) > 0
+	importOK := cache.importErr == ""
+	updatedAt, importedAt := cache.updatedAt, cache.importedAt
+	mtd, mtdMonth := cache.mtdKWh, cache.mtdMonth
+	var dataThrough time.Time
+	if cache.data != nil {
+		dataThrough = cache.data.DataThrough
+	}
+	cache.RUnlock()
+
+	var b strings.Builder
+	gauge := func(name, help string, v float64) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, v)
+	}
+	flag := func(ok bool) float64 {
+		if ok {
+			return 1
+		}
+		return 0
+	}
+	ts := func(t time.Time) float64 {
+		if t.IsZero() {
+			return 0
+		}
+		return float64(t.Unix())
+	}
+	gauge("idahopowerscrape_scrape_ok", "1 if the latest scrape of Idaho Power succeeded, 0 if it failed or has not run yet.", flag(scrapeOK))
+	gauge("idahopowerscrape_import_ok", "0 if the latest Home Assistant import failed, otherwise 1 (also when the import is disabled).", flag(importOK))
+	gauge("idahopowerscrape_last_scrape_success_timestamp_seconds", "Unix time of the last successful scrape, 0 if none yet.", ts(updatedAt))
+	gauge("idahopowerscrape_last_import_success_timestamp_seconds", "Unix time of the last successful Home Assistant import, 0 if none yet.", ts(importedAt))
+	gauge("idahopowerscrape_data_through_timestamp_seconds", "Unix time the newest published meter hour ends, 0 if none yet.", ts(dataThrough))
+
+	if mtdMonth != "" {
+		fmt.Fprintf(&b, "# HELP idahopowerscrape_month_to_date_kwh kWh used so far in the month, as stored in Home Assistant.\n# TYPE idahopowerscrape_month_to_date_kwh gauge\nidahopowerscrape_month_to_date_kwh{month=%q} %g\n", mtdMonth, mtd)
+	}
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprint(w, b.String())
+}
