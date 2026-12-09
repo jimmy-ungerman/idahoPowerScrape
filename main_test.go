@@ -258,3 +258,23 @@ func TestUsageEndpoint(t *testing.T) {
 		t.Errorf("health after failure: %d", code)
 	}
 }
+
+func TestTransportErrorOmitsQuery(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	addr := srv.URL
+	srv.Close() // connections now fail at the transport layer
+
+	client := &http.Client{Timeout: time.Second}
+	_, _, err := get(client, addr+"/api/Page/GetPageParameters?enc=SECRET-HANDOFF&parameters=SECRET-TOKEN")
+	if err == nil {
+		t.Fatal("expected a transport error")
+	}
+	for _, secret := range []string{"SECRET-HANDOFF", "SECRET-TOKEN", "enc=", addr} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error %q leaks %q", err, secret)
+		}
+	}
+	if !strings.Contains(err.Error(), "/api/Page/GetPageParameters") {
+		t.Errorf("error %q lost the request path", err)
+	}
+}
