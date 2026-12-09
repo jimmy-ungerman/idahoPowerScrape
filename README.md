@@ -28,6 +28,7 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 | `HA_ALLOW_INSECURE` | no | Set `true` to allow plain `http://` to a non-loopback host. The admin token is then sent unencrypted, so only use it on a network you trust |
 | `HA_TOKEN` | if `HA_URL` | Long-lived access token of an admin user (Profile → Security) |
 | `HA_COST_STATISTIC_ID` | no | Cost statistic, `source:name` with the same source as `HA_STATISTIC_ID` (default `<source>:grid_cost`). Set `off` to disable the cost import |
+| `HA_DEVICE_COSTS` | no | Comma-separated `energy_entity=name` pairs, e.g. `sensor.rack_energy=homelab_rack`. Each gets a cost statistic `<source>:<name>_cost`. See Device costs |
 | `HA_STATISTIC_ID` | no | Statistic to import into, `source:name` (default `idaho_power:grid_consumption`) |
 
 ## Endpoints
@@ -36,6 +37,9 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
   window, `data_through`, `timezone`, `updated_at`, `stale`, and `ha_imported_at` / `ha_import_error`
   when the Home Assistant import is enabled. Requires `Authorization: Bearer <API_TOKEN>`.
 - `GET /health` — liveness; unauthenticated.
+- `GET /metrics` — Prometheus gauges: `idahopowerscrape_scrape_ok`, `idahopowerscrape_import_ok`, and
+  `..._last_scrape_success_timestamp_seconds`, `..._last_import_success_timestamp_seconds`,
+  `..._data_through_timestamp_seconds`. Unauthenticated, no usage data or error text. Alert on these.
 - `GET /health/scrape` — fails if the last scrape or Home Assistant import errored, or the data is older than 6h15m. Requires the bearer token.
 
 The portal is polled every 6 hours; failed scrapes are retried after 1, 5 and 15 minutes.
@@ -106,3 +110,23 @@ so each hour is priced at the tier the month-to-date total had reached:
 In **Settings → Dashboards → Energy**, edit the grid consumption entry, choose **Use an entity
 tracking the total costs** and pick **Idaho Power grid cost**. Home Assistant's currency must be USD.
 Rates change each year: update `pricing.go` when they do.
+
+## Device costs
+
+Set `HA_DEVICE_COSTS` to price individual meters (a rack, an EV charger) the way the house is
+priced. Each entry is a Home Assistant energy entity (any sensor with long-term statistics, kWh,
+`total_increasing`) and a name:
+
+```
+HA_DEVICE_COSTS=sensor.homelab_rack_energy=homelab_rack,sensor.wall_connector_energy=tesla_charger
+```
+
+This imports `idaho_power:homelab_rack_cost` and `idaho_power:tesla_charger_cost` (USD). Each hour
+of the device's kWh is priced at the blended rate the whole house paid that hour, so the same
+device costs more once the house has moved into a higher tier, and more again in summer. A device
+carries no share of the service charge. Add the devices to Settings → Dashboards → Energy → Individual
+devices for kWh, and show the cost statistics in a statistics graph or statistic card.
+
+Costs follow the house's meter data, which is a few days behind, so a device's recent days appear
+once Idaho Power publishes them. A device sensor that has no statistics yet is skipped, not an
+error.

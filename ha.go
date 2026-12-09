@@ -61,6 +61,10 @@ type haImporter struct {
 	// tiered rates in pricing.go. Empty disables it.
 	costID string
 
+	// devices are individual meters (HA energy statistics) priced at the
+	// house's rate for each hour. They need costID, which supplies the rates.
+	devices []deviceCost
+
 	// readbackAttempts and readbackWait bound how long Import waits for the
 	// recorder to commit what it accepted.
 	readbackAttempts int
@@ -482,48 +486,24 @@ func (hc *haConn) hourlyChanges(ctx context.Context, id string, from time.Time) 
 	return out, nil
 }
 
-// importCost prices the hours of the consumption statistic that the cost
-// statistic doesn't cover yet. Tiers depend on the month's running total, so
-// each hour is priced from the stored consumption of its calendar month, and
-// the service charge is added at the first hour of each month.
-func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Location, readings []Reading) error {
-	meta, err := hc.metadata(ctx, h.costID)
-	if err != nil {
-		return fmt.Errorf("read cost statistic metadata: %w", err)
-	}
-	if meta != nil && (meta.Unit != costUnit || !meta.HasSum) {
-		return fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a %s sum statistic. Use a different HA_COST_STATISTIC_ID", h.costID, meta.Unit, meta.HasSum, costUnit)
-	}
+// houseHour is one stored hour of whole-house use with its price.
+type houseHour struct {
+	Start      time.Time // UTC
+	KWh        float64
+	EnergyCost float64 // dollars for this hour's kWh, before the service charge
+	Rate       float64 // blended dollars per kWh paid for this hour
+	MonthFirst bool    // local midnight on the 1st
+}
 
-	first := readings[0].Start
-	var lastStart time.Time
-	var baseSum float64
-	last, err := hc.lastStat(ctx, h.costID, "hour", first.Add(-baselineSlack))
-	if err != nil {
-		return fmt.Errorf("read existing cost statistics: %w", err)
-	}
-	switch {
-	case last != nil:
-		lastStart = time.UnixMilli(last.Start).UTC()
-		baseSum = *last.Sum
-	case meta != nil:
-		return fmt.Errorf("%s has statistics older than the fetched window; set a new HA_COST_STATISTIC_ID to start a separate series", h.costID)
-	}
-
-	// Price from the start of the first unpriced hour's month so the tier
-	// position is right even when the window starts mid-month.
-	t0 := first
-	for _, r := range readings {
-		if r.Start.After(lastStart) {
-			t0 = r.Start
-			break
-		}
-	}
-	t0 = t0.In(loc)
-	monthStart := time.Date(t0.Year(), t0.Month(), 1, 0, 0, 0, 0, loc)
+// houseHours prices every stored whole-house hour from the start of from's
+// calendar month. Tiers depend on the month's running total, so each hour is
+// priced from the stored consumption of its month.
+func (h *haImporter) houseHours(ctx context.Context, hc *haConn, loc *time.Location, from time.Time) ([]houseHour, error) {
+	from = from.In(loc)
+	monthStart := time.Date(from.Year(), from.Month(), 1, 0, 0, 0, 0, loc)
 	changes, err := hc.hourlyChanges(ctx, h.statisticID, monthStart)
 	if err != nil {
-		return fmt.Errorf("read consumption statistics: %w", err)
+		return nil, fmt.Errorf("read consumption statistics: %w", err)
 	}
 	starts := make([]int64, 0, len(changes))
 	for s := range changes {
@@ -531,8 +511,7 @@ func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Locat
 	}
 	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
 
-	var stats []importStat
-	sum := baseSum
+	var out []houseHour
 	var curMonth time.Month
 	var mtd float64
 	for _, s := range starts {
@@ -542,35 +521,201 @@ func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Locat
 		}
 		kwh := changes[s]
 		cost := energyCost(t.Month(), mtd, kwh)
+		rate := energyCost(t.Month(), mtd, 1) // next kWh's price, for an idle hour
 		if kwh > 0 {
+			rate = cost / kwh
 			mtd += kwh
 		}
-		if !t.UTC().After(lastStart) {
+		out = append(out, houseHour{
+			Start: t.UTC(), KWh: kwh, EnergyCost: cost, Rate: rate,
+			MonthFirst: t.Day() == 1 && t.Hour() == 0,
+		})
+	}
+	return out, nil
+}
+
+// costBase finds where a cost statistic's running total left off.
+func (h *haImporter) costBase(ctx context.Context, hc *haConn, id string, from time.Time, slack time.Duration) (meta *statMeta, lastStart time.Time, baseSum float64, err error) {
+	meta, err = hc.metadata(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, 0, fmt.Errorf("read %s metadata: %w", id, err)
+	}
+	if meta != nil && (meta.Unit != costUnit || !meta.HasSum) {
+		return nil, time.Time{}, 0, fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a %s sum statistic. Use a different id", id, meta.Unit, meta.HasSum, costUnit)
+	}
+	last, err := hc.lastStat(ctx, id, "hour", from.Add(-slack))
+	if err != nil {
+		return nil, time.Time{}, 0, fmt.Errorf("read existing %s statistics: %w", id, err)
+	}
+	switch {
+	case last != nil:
+		return meta, time.UnixMilli(last.Start).UTC(), *last.Sum, nil
+	case meta != nil:
+		return nil, time.Time{}, 0, fmt.Errorf("%s has statistics older than the fetched window; set a new id to start a separate series", id)
+	}
+	return meta, time.Time{}, 0, nil
+}
+
+func costMetadata(source, id, name string) map[string]any {
+	return map[string]any{
+		"mean_type":           0,
+		"has_sum":             true,
+		"name":                name,
+		"source":              source,
+		"statistic_id":        id,
+		"unit_class":          nil,
+		"unit_of_measurement": costUnit,
+	}
+}
+
+// importCost prices the hours of the consumption statistic that the cost
+// statistics don't cover yet: the whole house first, then each device.
+func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Location, readings []Reading) error {
+	first := readings[0].Start
+	_, lastStart, baseSum, err := h.costBase(ctx, hc, h.costID, first, baselineSlack)
+	if err != nil {
+		return err
+	}
+	// Price from the start of the first unpriced hour's month so the tier
+	// position is right even when the window starts mid-month.
+	t0 := first
+	for _, r := range readings {
+		if r.Start.After(lastStart) {
+			t0 = r.Start
+			break
+		}
+	}
+	hours, err := h.houseHours(ctx, hc, loc, t0)
+	if err != nil {
+		return err
+	}
+
+	var stats []importStat
+	sum := baseSum
+	for _, hr := range hours {
+		if !hr.Start.After(lastStart) {
 			continue
 		}
+		cost := hr.EnergyCost
 		// The service charge goes on the first hour of the billing month. A
 		// first import that starts mid-month gets none for that part-month.
-		if t.Day() == 1 && t.Hour() == 0 {
+		if hr.MonthFirst {
 			cost += serviceCharge()
 		}
 		sum += cost
-		stats = append(stats, importStat{Start: t.UTC().Format(time.RFC3339), State: sum, Sum: sum})
+		stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
+	}
+	if len(stats) > 0 {
+		if err := h.commit(ctx, hc, costMetadata(h.source, h.costID, costStatisticName), stats); err != nil {
+			return err
+		}
+		log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), h.costID, sum)
+	}
+
+	var errs []error
+	for _, d := range h.devices {
+		if err := h.importDeviceCost(ctx, hc, d, hours, first); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", d.name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// deviceCostSlack is how far back to look for a device cost series' last
+// hour. A device can be idle (an EV charger) for a long time.
+const deviceCostSlack = 31 * 24 * time.Hour
+
+// importDeviceCost prices a device's hourly kWh at the house's blended rate
+// for the same hour, so a device costs more once the house reaches a higher tier.
+func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, d deviceCost, hours []houseHour, first time.Time) error {
+	_, lastStart, baseSum, err := h.costBase(ctx, hc, d.costID, first, deviceCostSlack)
+	if err != nil {
+		return err
+	}
+	if len(hours) == 0 {
+		return nil
+	}
+	changes, err := hc.hourlyChanges(ctx, d.source, hours[0].Start)
+	if err != nil {
+		return fmt.Errorf("read %s statistics: %w", d.source, err)
+	}
+	if len(changes) == 0 {
+		log.Printf("home assistant: no statistics for %s yet; skipping %s", d.source, d.costID)
+		return nil
+	}
+	var stats []importStat
+	sum := baseSum
+	for _, hr := range hours {
+		if !hr.Start.After(lastStart) {
+			continue
+		}
+		kwh, ok := changes[hr.Start.UnixMilli()]
+		if !ok {
+			continue // the device has no row for this hour
+		}
+		if kwh > 0 {
+			sum += kwh * hr.Rate
+		}
+		stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
 	}
 	if len(stats) == 0 {
 		return nil
 	}
-	md := map[string]any{
-		"mean_type":           0,
-		"has_sum":             true,
-		"name":                costStatisticName,
-		"source":              h.source,
-		"statistic_id":        h.costID,
-		"unit_class":          nil,
-		"unit_of_measurement": costUnit,
-	}
-	if err := h.commit(ctx, hc, md, stats); err != nil {
+	if err := h.commit(ctx, hc, costMetadata(h.source, d.costID, d.title+" cost"), stats); err != nil {
 		return err
 	}
-	log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), h.costID, sum)
+	log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), d.costID, sum)
+	return nil
+}
+
+// deviceCost is an individual meter to price: source is its kWh statistic (an
+// energy entity such as sensor.rack_energy, or an external source:name id).
+type deviceCost struct {
+	source string
+	name   string // lowercase, underscores
+	title  string
+	costID string
+}
+
+var deviceSourceRe = regexp.MustCompile(`^[a-z0-9]+(?:_[a-z0-9]+)*[.:][a-z0-9]+(?:_[a-z0-9]+)*$`)
+var deviceNameRe = regexp.MustCompile(`^[a-z0-9]+(?:_[a-z0-9]+)*$`)
+
+// parseDeviceCosts parses "source=name,source=name" into devices whose cost
+// statistics are "<statistic source>:<name>_cost".
+func parseDeviceCosts(spec, statSource string) ([]deviceCost, error) {
+	var out []deviceCost
+	seen := map[string]bool{}
+	for _, item := range strings.Split(spec, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		src, name, ok := strings.Cut(item, "=")
+		src, name = strings.TrimSpace(src), strings.TrimSpace(name)
+		if !ok || !deviceSourceRe.MatchString(src) || !deviceNameRe.MatchString(name) {
+			return nil, fmt.Errorf("HA_DEVICE_COSTS entry %q must look like sensor.energy_entity=device_name (lowercase letters, digits, underscores)", item)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("HA_DEVICE_COSTS repeats the name %q", name)
+		}
+		seen[name] = true
+		title := strings.ToUpper(name[:1]) + strings.ReplaceAll(name[1:], "_", " ")
+		out = append(out, deviceCost{source: src, name: name, title: title, costID: statSource + ":" + name + "_cost"})
+	}
+	return out, nil
+}
+
+// withDevices enables per-device cost statistics. They are priced from the
+// house's hours, so the whole-house cost statistic must be enabled.
+func (h *haImporter) withDevices(devs []deviceCost) error {
+	if len(devs) > 0 && h.costID == "" {
+		return errors.New("HA_DEVICE_COSTS needs the house cost statistic; do not set HA_COST_STATISTIC_ID=off")
+	}
+	for _, d := range devs {
+		if d.costID == h.costID || d.costID == h.statisticID || d.source == h.statisticID {
+			return fmt.Errorf("HA_DEVICE_COSTS name %q collides with the house statistics", d.name)
+		}
+	}
+	h.devices = devs
 	return nil
 }

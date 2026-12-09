@@ -309,6 +309,7 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("/usage", usageHandler)
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/health/scrape", scrapeHealthHandler)
+	mux.HandleFunc("/metrics", metricsHandler)
 	return mux
 }
 
@@ -362,7 +363,14 @@ func main() {
 		if err := importer.withCost(costID); err != nil {
 			log.Fatal(err)
 		}
-		log.Printf("importing into Home Assistant as %s (cost: %q)", importer.statisticID, importer.costID)
+		devs, err := parseDeviceCosts(os.Getenv("HA_DEVICE_COSTS"), importer.source)
+		if err == nil {
+			err = importer.withDevices(devs)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("importing into Home Assistant as %s (cost: %q, %d devices)", importer.statisticID, importer.costID, len(importer.devices))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
