@@ -58,13 +58,26 @@ func get(client *http.Client, u string) (*http.Response, []byte, error) {
 	return do(client, req)
 }
 
+// redactURLError drops the request URL from a transport error. net/http wraps
+// failures in *url.Error, whose text includes the full URL, and the usage
+// provider's URLs carry the one-time handoff value and session token in the
+// query string. Errors are logged and served from /usage, so keep only the
+// method, path and underlying cause.
+func redactURLError(req *http.Request, err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s %s: %w", req.Method, req.URL.Path, ue.Err)
+	}
+	return err
+}
+
 // do sends req and returns the response with its (size-capped) body.
 func do(client *http.Client, req *http.Request) (*http.Response, []byte, error) {
 	req.Header.Set("User-Agent", userAgent)
 	log.Printf("  %s %s", req.Method, req.URL.Host+req.URL.Path)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, redactURLError(req, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
