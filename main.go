@@ -33,6 +33,12 @@ var cache struct {
 	data      *Usage
 	err       string
 	updatedAt time.Time
+
+	// importErr is the last Home Assistant import failure, "" if the last
+	// import succeeded or import is disabled.
+	importErr string
+	// importedAt is when the last import succeeded.
+	importedAt time.Time
 }
 
 func listenPort() string {
@@ -80,18 +86,68 @@ func refresh(scrape func() (*Usage, error)) bool {
 	return true
 }
 
-func poll(ctx context.Context, scrape func() (*Usage, error)) {
+// cycle runs one scrape and, if configured, imports the result into Home
+// Assistant. It reports whether both steps succeeded, so a failed import is
+// retried on the short retry schedule rather than after a full poll interval.
+// After a failed import the cached scrape is reused instead of hitting the
+// portal again, as long as it is still fresh.
+func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImporter) bool {
+	cache.RLock()
+	reuse := importer != nil && cache.importErr != "" && cache.err == "" &&
+		cache.data != nil && time.Since(cache.updatedAt) < pollInterval
+	cache.RUnlock()
+	if !reuse && !refresh(scrape) {
+		return false
+	}
+	if importer == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	cache.RLock()
+	u := cache.data
+	cache.RUnlock()
+
+	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := importer.Import(ictx, u)
+
+	cache.Lock()
+	defer cache.Unlock()
+	if err != nil {
+		cache.importErr = err.Error()
+		log.Printf("home assistant import failed: %v", err)
+		return false
+	}
+	cache.importErr = ""
+	cache.importedAt = time.Now().UTC()
+	return true
+}
+
+func poll(ctx context.Context, cycle func() bool) {
 	failures := 0
 	for {
-		if refresh(scrape) {
+		if cycle() {
 			failures = 0
 		} else {
 			failures++
 		}
+		delay := nextDelay(failures)
+		if failures == 0 {
+			// A retry may have reused an older scrape; keep the poll cadence
+			// anchored to when the portal was last read.
+			cache.RLock()
+			age := time.Since(cache.updatedAt)
+			cache.RUnlock()
+			if d := pollInterval - age; d < delay {
+				delay = max(d, retryDelays[0])
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(nextDelay(failures)):
+		case <-time.After(delay):
 		}
 	}
 }
@@ -137,7 +193,7 @@ func usageHandler(w http.ResponseWriter, r *http.Request) {
 	if l, err := time.LoadLocation(cache.data.Timezone); err == nil {
 		loc = l
 	}
-	json.NewEncoder(w).Encode(map[string]any{
+	body := map[string]any{
 		"readings":     cache.data.Readings,
 		"daily":        dailyTotals(cache.data.Readings, loc),
 		"total_kwh":    total,
@@ -145,7 +201,14 @@ func usageHandler(w http.ResponseWriter, r *http.Request) {
 		"timezone":     cache.data.Timezone,
 		"updated_at":   cache.updatedAt,
 		"stale":        cache.err != "" || time.Since(cache.updatedAt) > scrapeFreshness,
-	})
+	}
+	if cache.importErr != "" {
+		body["ha_import_error"] = cache.importErr
+	}
+	if !cache.importedAt.IsZero() {
+		body["ha_imported_at"] = cache.importedAt
+	}
+	json.NewEncoder(w).Encode(body)
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -173,6 +236,9 @@ func scrapeHealthHandler(w http.ResponseWriter, r *http.Request) {
 func scrapeUnhealthyReason() string {
 	if cache.err != "" {
 		return cache.err
+	}
+	if cache.importErr != "" {
+		return "home assistant import: " + cache.importErr
 	}
 	if cache.data == nil || len(cache.data.Readings) == 0 {
 		return "no successful scrape"
@@ -274,9 +340,25 @@ func main() {
 		log.Println("IDAHO_POWER_USERNAME or IDAHO_POWER_PASSWORD is unset; scrapes will fail to log in")
 	}
 	days := lookbackDays()
+	importer, err := newHAImporter(os.Getenv("HA_URL"), os.Getenv("HA_TOKEN"), os.Getenv("HA_STATISTIC_ID"), os.Getenv("HA_ALLOW_INSECURE") == "true")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if importer == nil {
+		log.Println("HA_URL is unset; not importing into Home Assistant")
+	} else {
+		// Readings held back behind a late hour must stay in the fetched window
+		// until the gap fills or expires.
+		if min := int(gapGrace/(24*time.Hour)) + 2; days < min {
+			days = min
+		}
+		log.Printf("importing into Home Assistant as %s", importer.statisticID)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go poll(ctx, func() (*Usage, error) { return scrape(username, password, days) })
+	go poll(ctx, func() bool {
+		return cycle(ctx, func() (*Usage, error) { return scrape(username, password, days) }, importer)
+	})
 
 	srv := &http.Server{
 		Addr:              ":" + listenPort(),

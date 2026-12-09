@@ -190,7 +190,21 @@ func TestNextDelay(t *testing.T) {
 	}
 }
 
+// resetCache clears the package-level cache before and after a test that uses it.
+func resetCache(t *testing.T) {
+	t.Helper()
+	clear := func() {
+		cache.Lock()
+		defer cache.Unlock()
+		cache.data, cache.err, cache.updatedAt = nil, "", time.Time{}
+		cache.importErr, cache.importedAt = "", time.Time{}
+	}
+	clear()
+	t.Cleanup(clear)
+}
+
 func TestUsageEndpoint(t *testing.T) {
+	resetCache(t)
 	t.Setenv("API_TOKEN", "secret")
 	srv := httptest.NewServer(newMux())
 	defer srv.Close()
