@@ -27,6 +27,7 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 | `HA_URL` | no | Home Assistant base URL, e.g. `https://homeassistant.example.com`. Unset disables the import. Must not contain credentials or a query string |
 | `HA_ALLOW_INSECURE` | no | Set `true` to allow plain `http://` to a non-loopback host. The admin token is then sent unencrypted, so only use it on a network you trust |
 | `HA_TOKEN` | if `HA_URL` | Long-lived access token of an admin user (Profile → Security) |
+| `HA_COST_STATISTIC_ID` | no | Cost statistic, `source:name` with the same source as `HA_STATISTIC_ID` (default `<source>:grid_cost`). Set `off` to disable the cost import |
 | `HA_STATISTIC_ID` | no | Statistic to import into, `source:name` (default `idaho_power:grid_consumption`) |
 
 ## Endpoints
@@ -82,3 +83,24 @@ How it behaves:
   fail `/health/scrape`.
 - Only consumption is imported. Export (solar) readings are fetched but not yet imported.
 - The data lags about 3 days, so the dashboard's most recent days fill in late.
+
+## Cost
+
+With the import enabled, a second statistic, `idaho_power:grid_cost` (USD), is imported from the
+same hours. Idaho Power's residential price is tiered per month (rates in `pricing.go`, from
+[the pricing page](https://idahopower.com/accounts-service/understand-your-bill/pricing/idaho-pricing/for-your-home/)),
+so each hour is priced at the tier the month-to-date total had reached:
+
+- Tier 1 up to 800 kWh, tier 2 to 2,000 kWh, tier 3 above, with separate summer (June-September)
+  and non-summer prices. A tier-crossing hour is split.
+- The Power Cost and Fixed Cost adjustments are added to every kWh.
+- The $15.00 service charge lands on the first hour of each calendar month. The first import of a
+  part-month does not get one.
+- Not included: taxes, the Energy Efficiency Rider, BPA credits and other riders, so the total
+  runs a little below the bill.
+- Months are calendar months, not your meter-read cycle, so the tier reset can differ from the bill
+  by a few days.
+
+In **Settings → Dashboards → Energy**, edit the grid consumption entry, choose **Use an entity
+tracking the total costs** and pick **Idaho Power grid cost**. Home Assistant's currency must be USD.
+Rates change each year: update `pricing.go` when they do.

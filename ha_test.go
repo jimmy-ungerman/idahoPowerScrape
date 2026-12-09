@@ -99,7 +99,14 @@ func (f *fakeHA) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			rows := []map[string]any{}
 			for _, s := range starts {
-				rows = append(rows, map[string]any{"start": s, "end": s + 3600000, "sum": f.stats[sid][s]})
+				row := map[string]any{"start": s, "end": s + 3600000, "sum": f.stats[sid][s]}
+				// change is the sum minus the previous hour's, like HA's.
+				if prev, ok := f.stats[sid][s-3600000]; ok {
+					row["change"] = f.stats[sid][s] - prev
+				} else {
+					row["change"] = f.stats[sid][s]
+				}
+				rows = append(rows, row)
 			}
 			_ = period
 			reply(map[string]any{sid: rows})
@@ -156,6 +163,15 @@ func newTestImporter(t *testing.T, srv *httptest.Server, token string) *haImport
 	}
 	h.readbackWait = time.Millisecond
 	h.readbackAttempts = 3
+	return h
+}
+
+func newCostImporter(t *testing.T, srv *httptest.Server) *haImporter {
+	t.Helper()
+	h := newTestImporter(t, srv, "tok")
+	if err := h.withCost("idaho_power:grid_cost"); err != nil {
+		t.Fatal(err)
+	}
 	return h
 }
 

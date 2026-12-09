@@ -352,7 +352,17 @@ func main() {
 		if min := int(gapGrace/(24*time.Hour)) + 2; days < min {
 			days = min
 		}
-		log.Printf("importing into Home Assistant as %s", importer.statisticID)
+		costID := os.Getenv("HA_COST_STATISTIC_ID")
+		switch costID {
+		case "":
+			costID = importer.source + ":grid_cost"
+		case "off":
+			costID = ""
+		}
+		if err := importer.withCost(costID); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("importing into Home Assistant as %s (cost: %q)", importer.statisticID, importer.costID)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
