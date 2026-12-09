@@ -1,0 +1,305 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	// Idaho Power publishes meter data about once a day, a few days behind, so
+	// polling more often than this gains nothing.
+	pollInterval    = 6 * time.Hour
+	scrapeFreshness = pollInterval + 15*time.Minute
+
+	defaultLookbackDays = 7
+	maxLookbackDays     = 31
+)
+
+var cache struct {
+	sync.RWMutex
+	data      *Usage
+	err       string
+	updatedAt time.Time
+}
+
+func listenPort() string {
+	if p := os.Getenv("PORT"); p != "" {
+		return p
+	}
+	return "5124"
+}
+
+func lookbackDays() int {
+	if v := os.Getenv("LOOKBACK_DAYS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= maxLookbackDays {
+			return n
+		}
+		log.Printf("ignoring LOOKBACK_DAYS=%q (want 1-%d)", v, maxLookbackDays)
+	}
+	return defaultLookbackDays
+}
+
+// retryDelays are the waits after consecutive failed scrapes, before falling
+// back to pollInterval.
+var retryDelays = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+
+func nextDelay(failures int) time.Duration {
+	if failures > 0 && failures <= len(retryDelays) {
+		return retryDelays[failures-1]
+	}
+	return pollInterval
+}
+
+// refresh runs one scrape and records the result. It reports success.
+func refresh(scrape func() (*Usage, error)) bool {
+	u, err := scrape()
+	cache.Lock()
+	defer cache.Unlock()
+	if err != nil {
+		cache.err = err.Error()
+		log.Printf("scrape failed: %v", err)
+		return false
+	}
+	cache.data = u
+	cache.err = ""
+	cache.updatedAt = time.Now().UTC()
+	log.Printf("cache updated: %d readings through %s", len(u.Readings), u.DataThrough.Format(time.RFC3339))
+	return true
+}
+
+func poll(ctx context.Context, scrape func() (*Usage, error)) {
+	failures := 0
+	for {
+		if refresh(scrape) {
+			failures = 0
+		} else {
+			failures++
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(nextDelay(failures)):
+		}
+	}
+}
+
+// DailyTotal is one local calendar day's use.
+type DailyTotal struct {
+	Date string  `json:"date"`
+	KWh  float64 `json:"kwh"`
+}
+
+// dailyTotals sums readings by local calendar day. Days with fewer than 24
+// readings (the data is still arriving) are still reported.
+func dailyTotals(rs []Reading, loc *time.Location) []DailyTotal {
+	var out []DailyTotal
+	for _, r := range rs {
+		d := r.Start.In(loc).Format("2006-01-02")
+		if n := len(out); n > 0 && out[n-1].Date == d {
+			out[n-1].KWh += r.KWh
+		} else {
+			out = append(out, DailyTotal{Date: d, KWh: r.KWh})
+		}
+	}
+	return out
+}
+
+func usageHandler(w http.ResponseWriter, r *http.Request) {
+	if !authorize(w, r) {
+		return
+	}
+	cache.RLock()
+	defer cache.RUnlock()
+
+	if cache.data == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "data not yet available, please retry shortly"})
+		return
+	}
+	var total float64
+	for _, r := range cache.data.Readings {
+		total += r.KWh
+	}
+	loc := time.UTC
+	if l, err := time.LoadLocation(cache.data.Timezone); err == nil {
+		loc = l
+	}
+	json.NewEncoder(w).Encode(map[string]any{
+		"readings":     cache.data.Readings,
+		"daily":        dailyTotals(cache.data.Readings, loc),
+		"total_kwh":    total,
+		"data_through": cache.data.DataThrough,
+		"timezone":     cache.data.Timezone,
+		"updated_at":   cache.updatedAt,
+		"stale":        cache.err != "" || time.Since(cache.updatedAt) > scrapeFreshness,
+	})
+}
+
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func scrapeHealthHandler(w http.ResponseWriter, r *http.Request) {
+	if !authorize(w, r) {
+		return
+	}
+	cache.RLock()
+	defer cache.RUnlock()
+
+	if reason := scrapeUnhealthyReason(); reason != "" {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]any{"status": "fail", "error": reason, "updated_at": cache.updatedAt})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"status": "ok", "updated_at": cache.updatedAt})
+}
+
+// scrapeUnhealthyReason reports why the latest scrape is not usable. Caller
+// must hold cache.RLock.
+func scrapeUnhealthyReason() string {
+	if cache.err != "" {
+		return cache.err
+	}
+	if cache.data == nil || len(cache.data.Readings) == 0 {
+		return "no successful scrape"
+	}
+	if time.Since(cache.updatedAt) > scrapeFreshness {
+		return "scrape data is stale"
+	}
+	return ""
+}
+
+func authorize(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Set("Content-Type", "application/json")
+	configured := os.Getenv("API_TOKEN")
+	if configured == "" {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "api token is not configured"})
+		return false
+	}
+	got, ok := bearerToken(r.Header.Get("Authorization"))
+	if !ok || !tokenMatches(got, configured) {
+		log.Printf("unauthorized %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return false
+	}
+	return true
+}
+
+func bearerToken(header string) (string, bool) {
+	const prefix = "Bearer "
+	if len(header) < len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+		return "", false
+	}
+	token := header[len(prefix):]
+	if token == "" || strings.Contains(token, " ") {
+		return "", false
+	}
+	return token, true
+}
+
+func tokenMatches(got, want string) bool {
+	sumGot := sha256.Sum256([]byte(got))
+	sumWant := sha256.Sum256([]byte(want))
+	return subtle.ConstantTimeCompare(sumGot[:], sumWant[:]) == 1
+}
+
+func healthcheck(url string) error {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK || body.Status != "ok" {
+		return fmt.Errorf("status %d %q", resp.StatusCode, body.Status)
+	}
+	return nil
+}
+
+func newMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/usage", usageHandler)
+	mux.HandleFunc("/health", healthHandler)
+	mux.HandleFunc("/health/scrape", scrapeHealthHandler)
+	return mux
+}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "health" {
+		if err := healthcheck("http://127.0.0.1:" + listenPort() + "/health"); err != nil {
+			log.Printf("health check: %v", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	username := os.Getenv("IDAHO_POWER_USERNAME")
+	password := os.Getenv("IDAHO_POWER_PASSWORD")
+	if len(os.Args) > 1 && os.Args[1] == "once" {
+		// One-off scrape printed as JSON, for trying credentials without the server.
+		u, err := scrape(username, password, lookbackDays())
+		if err != nil {
+			log.Fatal(err)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		enc.Encode(u)
+		return
+	}
+	if os.Getenv("API_TOKEN") == "" {
+		log.Println("API_TOKEN is unset; usage routes will reject requests")
+	}
+	if username == "" || password == "" {
+		log.Println("IDAHO_POWER_USERNAME or IDAHO_POWER_PASSWORD is unset; scrapes will fail to log in")
+	}
+	days := lookbackDays()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go poll(ctx, func() (*Usage, error) { return scrape(username, password, days) })
+
+	srv := &http.Server{
+		Addr:              ":" + listenPort(),
+		Handler:           newMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+	}()
+	log.Println("Listening on :" + listenPort())
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+	<-shutdownDone
+	log.Println("Shut down")
+}
