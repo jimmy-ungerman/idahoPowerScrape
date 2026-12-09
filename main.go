@@ -381,7 +381,27 @@ func main() {
 		if err := importer.withCost(costID); err != nil {
 			log.Fatal(err)
 		}
-		log.Printf("importing into Home Assistant as %s (cost: %q)", importer.statisticID, importer.costID)
+		devs, err := parseDeviceCosts(os.Getenv("HA_DEVICE_COSTS"), importer.source)
+		if err == nil {
+			err = importer.withDevices(devs)
+		}
+		if err == nil {
+			err = importer.withVM(os.Getenv("VM_URL"))
+		}
+		if err == nil {
+			var vmDevs []deviceCost
+			if vmDevs, err = parseVMDevices(os.Getenv("VM_DEVICES"), importer.source); err == nil {
+				if len(vmDevs) > 0 && importer.vm == nil {
+					err = errors.New("VM_DEVICES needs VM_URL")
+				} else {
+					err = importer.withDevices(vmDevs)
+				}
+			}
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("importing into Home Assistant as %s (cost: %q, %d devices)", importer.statisticID, importer.costID, len(importer.devices))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

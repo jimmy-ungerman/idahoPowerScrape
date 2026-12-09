@@ -28,6 +28,9 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 | `HA_ALLOW_INSECURE` | no | Set `true` to allow plain `http://` to a non-loopback host. The admin token is then sent unencrypted, so only use it on a network you trust |
 | `HA_TOKEN` | if `HA_URL` | Long-lived access token of an admin user (Profile → Security) |
 | `HA_COST_STATISTIC_ID` | no | Cost statistic, `source:name` with the same source as `HA_STATISTIC_ID` (default `<source>:grid_cost`). Set `off` to disable the cost import |
+| `HA_DEVICE_COSTS` | no | Comma-separated `energy_entity=name` pairs, e.g. `sensor.rack_energy=homelab_rack`. Each gets a cost statistic `<source>:<name>_cost`. See Device costs |
+| `VM_URL` | no | VictoriaMetrics (or Prometheus API) base URL, e.g. `http://vmsingle-victoria-metrics.o11y.svc.cluster.local:8428`. Needed for `VM_DEVICES` |
+| `VM_DEVICES` | no | One `name=<PromQL expression in watts>` per line, for devices metered in VictoriaMetrics. See Device costs |
 | `HA_STATISTIC_ID` | no | Statistic to import into, `source:name` (default `idaho_power:grid_consumption`) |
 
 ## Endpoints
@@ -111,3 +114,41 @@ so each hour is priced at the tier the month-to-date total had reached:
 In **Settings → Dashboards → Energy**, edit the grid consumption entry, choose **Use an entity
 tracking the total costs** and pick **Idaho Power grid cost**. Home Assistant's currency must be USD.
 Rates change each year: update `pricing.go` when they do.
+
+## Device costs
+
+Set `HA_DEVICE_COSTS` to price individual meters (a rack, an EV charger) the way the house is
+priced. Each entry is a Home Assistant energy entity (any sensor with long-term statistics, kWh,
+`total_increasing`) and a name:
+
+```
+HA_DEVICE_COSTS=sensor.homelab_rack_energy=homelab_rack,sensor.wall_connector_energy=tesla_charger
+```
+
+This imports `idaho_power:homelab_rack_cost` and `idaho_power:tesla_charger_cost` (USD). Each hour
+of the device's kWh is priced at the blended rate the whole house paid that hour, so the same
+device costs more once the house has moved into a higher tier, and more again in summer. A device
+carries no share of the service charge. Add the devices to Settings → Dashboards → Energy → Individual
+devices for kWh, and show the cost statistics in a statistics graph or statistic card.
+
+### Devices metered in VictoriaMetrics
+
+A device that isn't a Home Assistant energy sensor can be read from VictoriaMetrics instead. Give
+`VM_URL` and one line per device in `VM_DEVICES`, each a PromQL expression for the device's power in
+watts that returns a single series:
+
+```
+VM_DEVICES=homelab_rack=network_ups_tools_ups_load{ups="ups"} * network_ups_tools_ups_realpower_nominal{ups="ups"} / 100
+```
+
+Each complete hour's energy is the average of that expression over the hour. The service imports it
+as `idaho_power:homelab_rack_energy` (kWh) right away, so Home Assistant has a gap-free energy series
+that survives Home Assistant restarts (add it under Individual devices), and prices it into
+`idaho_power:homelab_rack_cost` once Idaho Power has published the same hours.
+
+### When costs appear
+
+A device's cost for an hour appears only once Idaho Power has published that hour (about 3 days
+later), because the tier depends on the house's total so far in the month. The cost is then exact
+for the tier the house was in, and is never revised. Energy for VictoriaMetrics devices is
+available sooner. A device sensor with no statistics yet is skipped, not an error.

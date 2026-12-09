@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"math"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -147,5 +148,93 @@ func TestMonthToDate(t *testing.T) {
 	kwh, month, err = h.MonthToDate(context.Background(), u, time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC))
 	if err != nil || month != "2027-01" || kwh != 0 {
 		t.Errorf("empty month = %v %s %v", kwh, month, err)
+	}
+}
+
+func newDeviceImporter(t *testing.T, srv *httptest.Server, spec string) *haImporter {
+	t.Helper()
+	h := newCostImporter(t, srv)
+	devs, err := parseDeviceCosts(spec, h.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.withDevices(devs); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestDeviceCostFollowsTheHousesTier(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	t0 := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC) // Dec 1 00:00 Boise
+	// The rack uses 1 kWh every hour; the house uses 500 kWh every hour, so it
+	// moves from tier 1 into tier 2 during the second hour.
+	for i := 0; i < 3; i++ {
+		fake.set("sensor.rack_energy", t0.Add(time.Duration(i)*time.Hour), float64(i+1))
+	}
+	u := &Usage{Readings: hours(t0, 500, 500, 500), Timezone: "America/Boise"}
+	if err := h.Import(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	rate := func(before float64) float64 { return energyCost(time.December, before, 500) / 500 }
+	got := fake.stats["idaho_power:homelab_rack_cost"]
+	if len(got) != 3 {
+		t.Fatalf("device cost rows = %v", got)
+	}
+	r1, r2, r3 := rate(0), rate(500), rate(1000)
+	if !(r1 < r2 && r2 < r3) {
+		t.Fatalf("rates should rise with the tier: %v %v %v", r1, r2, r3)
+	}
+	if v := got[t0.UnixMilli()]; !near(v, r1) {
+		t.Errorf("hour 1 = %v, want %v", v, r1)
+	}
+	if v := got[t0.Add(2*time.Hour).UnixMilli()]; !near(v, r1+r2+r3) {
+		t.Errorf("total = %v, want %v", v, r1+r2+r3)
+	}
+	// No service charge on a device: it is a fixed cost of the house.
+	if md := fake.metadata[len(fake.metadata)-1]; md["name"] != "Homelab rack cost" || md["unit_of_measurement"] != "USD" {
+		t.Errorf("device metadata = %v", md)
+	}
+
+	// A later import continues from the stored total.
+	fake.set("sensor.rack_energy", t0.Add(3*time.Hour), 4)
+	u.Readings = hours(t0, 500, 500, 500, 1200)
+	if err := h.Import(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	r4 := energyCost(time.December, 1500, 1200) / 1200
+	if v := fake.stats["idaho_power:homelab_rack_cost"][t0.Add(3*time.Hour).UnixMilli()]; !near(v, r1+r2+r3+r4) {
+		t.Errorf("after increment = %v, want %v", v, r1+r2+r3+r4)
+	}
+}
+
+func TestDeviceWithoutStatisticsIsSkipped(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.not_yet=wall_connector")
+	t0 := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+	if err := h.Import(context.Background(), &Usage{Readings: hours(t0, 5), Timezone: "America/Boise"}); err != nil {
+		t.Fatalf("a missing device sensor must not fail the import: %v", err)
+	}
+	if len(fake.stats["idaho_power:wall_connector_cost"]) != 0 || len(fake.stats["idaho_power:grid_cost"]) != 1 {
+		t.Errorf("stats = %v", fake.stats)
+	}
+}
+
+func TestParseDeviceCosts(t *testing.T) {
+	devs, err := parseDeviceCosts(" sensor.rack_energy=homelab_rack , sensor.wc_energy=tesla_charger,", "idaho_power")
+	if err != nil || len(devs) != 2 || devs[1].costID != "idaho_power:tesla_charger_cost" || devs[0].title != "Homelab rack" {
+		t.Fatalf("devs = %+v, err = %v", devs, err)
+	}
+	for _, bad := range []string{"sensor.rack", "Sensor.Rack=x", "sensor.a=b c", "sensor.a=x,sensor.b=x"} {
+		if _, err := parseDeviceCosts(bad, "idaho_power"); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	h := &haImporter{statisticID: "idaho_power:grid_consumption", source: "idaho_power"}
+	if h.withDevices(devs) == nil {
+		t.Error("devices without the house cost statistic accepted")
 	}
 }
