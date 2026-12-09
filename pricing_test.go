@@ -123,3 +123,29 @@ func TestWithCostValidation(t *testing.T) {
 		t.Errorf("empty must disable: %v %q", err, h.costID)
 	}
 }
+
+func TestMonthToDate(t *testing.T) {
+	_, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	// Hours straddling Dec 1 00:00 in Boise (07:00 UTC): the last two November
+	// hours must not count towards December.
+	t0 := time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC)
+	u := &Usage{Readings: hours(t0, 10, 10, 3, 4), Timezone: "America/Boise"}
+	if err := h.Import(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	kwh, month, err := h.MonthToDate(context.Background(), u, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if month != "2026-12" || !near(kwh, 7) {
+		t.Errorf("month-to-date = %v kWh for %s, want 7 for 2026-12", kwh, month)
+	}
+	// A month with no data yet is zero, so a consumer starts in tier 1.
+	kwh, month, err = h.MonthToDate(context.Background(), u, time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC))
+	if err != nil || month != "2027-01" || kwh != 0 {
+		t.Errorf("empty month = %v %s %v", kwh, month, err)
+	}
+}

@@ -33,12 +33,14 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 ## Endpoints
 
 - `GET /usage` — `readings` (hourly kWh, UTC start times), `daily` totals, `total_kwh` for the
-  window, `data_through`, `timezone`, `updated_at`, `stale`, and `ha_imported_at` / `ha_import_error`
+  window, `month_to_date_kwh` and `month_to_date_month` (the kWh Home Assistant stores for the
+  current calendar month, so something else can tell which tier the month is in; ignore it when the
+  month is not the current one), `data_through`, `timezone`, `updated_at`, `stale`, and `ha_imported_at` / `ha_import_error`
   when the Home Assistant import is enabled. Requires `Authorization: Bearer <API_TOKEN>`.
 - `GET /health` — liveness; unauthenticated.
 - `GET /metrics` — Prometheus gauges: `idahopowerscrape_scrape_ok`, `idahopowerscrape_import_ok`, and
   `..._last_scrape_success_timestamp_seconds`, `..._last_import_success_timestamp_seconds`,
-  `..._data_through_timestamp_seconds`. Unauthenticated, no usage data or error text. Alert on these.
+  `..._data_through_timestamp_seconds`, and `idahopowerscrape_month_to_date_kwh{month}`. Unauthenticated: only flags, timestamps and the month total, no readings or error text. Alert on these.
 - `GET /health/scrape` — fails if the last scrape or Home Assistant import errored, or the data is older than 6h15m. Requires the bearer token.
 
 The portal is polled every 6 hours; failed scrapes are retried after 1, 5 and 15 minutes.

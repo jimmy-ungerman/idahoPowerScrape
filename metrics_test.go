@@ -31,6 +31,7 @@ func TestMetrics(t *testing.T) {
 	through := time.Date(2026, 12, 6, 7, 0, 0, 0, time.UTC)
 	cache.Lock()
 	cache.data = &Usage{Readings: hours(through.Add(-time.Hour), 1), DataThrough: through}
+	cache.mtdKWh, cache.mtdMonth = 123.5, "2026-12"
 	cache.updatedAt = time.Unix(1000, 0)
 	cache.importedAt = time.Unix(2000, 0)
 	cache.Unlock()
@@ -38,6 +39,7 @@ func TestMetrics(t *testing.T) {
 	for _, want := range []string{
 		"idahopowerscrape_scrape_ok 1\n",
 		"idahopowerscrape_import_ok 1\n",
+		"idahopowerscrape_month_to_date_kwh{month=\"2026-12\"} 123.5\n",
 		"idahopowerscrape_last_scrape_success_timestamp_seconds 1000\n",
 		"idahopowerscrape_last_import_success_timestamp_seconds 2000\n",
 		fmt.Sprintf("idahopowerscrape_data_through_timestamp_seconds %g\n", float64(through.Unix())),
@@ -60,5 +62,6 @@ func TestMetrics(t *testing.T) {
 	}
 	cache.Lock()
 	cache.data, cache.err, cache.importErr = nil, "", ""
+	cache.mtdKWh, cache.mtdMonth = 0, ""
 	cache.Unlock()
 }
