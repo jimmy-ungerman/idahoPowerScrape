@@ -89,20 +89,29 @@ func refresh(scrape func() (*Usage, error)) bool {
 // cycle runs one scrape and, if configured, imports the result into Home
 // Assistant. It reports whether both steps succeeded, so a failed import is
 // retried on the short retry schedule rather than after a full poll interval.
-func cycle(scrape func() (*Usage, error), importer *haImporter) bool {
-	if !refresh(scrape) {
+// After a failed import the cached scrape is reused instead of hitting the
+// portal again, as long as it is still fresh.
+func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImporter) bool {
+	cache.RLock()
+	reuse := importer != nil && cache.importErr != "" && cache.err == "" &&
+		cache.data != nil && time.Since(cache.updatedAt) < pollInterval
+	cache.RUnlock()
+	if !reuse && !refresh(scrape) {
 		return false
 	}
 	if importer == nil {
 		return true
 	}
+	if ctx.Err() != nil {
+		return false
+	}
 	cache.RLock()
 	u := cache.data
 	cache.RUnlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	err := importer.Import(ctx, u)
+	err := importer.Import(ictx, u)
 
 	cache.Lock()
 	defer cache.Unlock()
@@ -320,7 +329,7 @@ func main() {
 		log.Println("IDAHO_POWER_USERNAME or IDAHO_POWER_PASSWORD is unset; scrapes will fail to log in")
 	}
 	days := lookbackDays()
-	importer, err := newHAImporter(os.Getenv("HA_URL"), os.Getenv("HA_TOKEN"), os.Getenv("HA_STATISTIC_ID"))
+	importer, err := newHAImporter(os.Getenv("HA_URL"), os.Getenv("HA_TOKEN"), os.Getenv("HA_STATISTIC_ID"), os.Getenv("HA_ALLOW_INSECURE") == "true")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -332,7 +341,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go poll(ctx, func() bool {
-		return cycle(func() (*Usage, error) { return scrape(username, password, days) }, importer)
+		return cycle(ctx, func() (*Usage, error) { return scrape(username, password, days) }, importer)
 	})
 
 	srv := &http.Server{

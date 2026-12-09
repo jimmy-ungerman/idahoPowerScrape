@@ -22,10 +22,13 @@ type fakeHA struct {
 	stats    map[string]map[int64]float64 // statistic_id -> start ms -> sum
 	metadata []map[string]any             // metadata of each import call
 	imports  int
+	starts   [][]string        // start of each row, per import call
+	units    map[string]string // registered statistic_id -> unit
+	noCommit bool              // accept imports but never store them
 }
 
 func newFakeHA(token string) (*fakeHA, *httptest.Server) {
-	f := &fakeHA{token: token, stats: map[string]map[int64]float64{}}
+	f := &fakeHA{token: token, stats: map[string]map[int64]float64{}, units: map[string]string{}}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	return f, srv
 }
@@ -37,6 +40,9 @@ func (f *fakeHA) set(id string, start time.Time, sum float64) {
 		f.stats[id] = map[int64]float64{}
 	}
 	f.stats[id][start.UnixMilli()] = sum
+	if f.units[id] == "" {
+		f.units[id] = "kWh"
+	}
 }
 
 func (f *fakeHA) serve(w http.ResponseWriter, r *http.Request) {
@@ -97,19 +103,34 @@ func (f *fakeHA) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = period
 			reply(map[string]any{sid: rows})
+		case "recorder/get_statistics_metadata":
+			res := []map[string]any{}
+			for _, sid := range msg["statistic_ids"].([]any) {
+				if u, ok := f.units[sid.(string)]; ok {
+					res = append(res, map[string]any{"statistic_id": sid, "unit_of_measurement": u, "has_sum": true})
+				}
+			}
+			reply(res)
 		case "recorder/import_statistics":
 			md := msg["metadata"].(map[string]any)
 			f.metadata = append(f.metadata, md)
 			f.imports++
 			sid := md["statistic_id"].(string)
+			var callStarts []string
 			for _, it := range msg["stats"].([]any) {
 				row := it.(map[string]any)
+				callStarts = append(callStarts, row["start"].(string))
+				if f.noCommit {
+					continue
+				}
+				f.units[sid] = md["unit_of_measurement"].(string)
 				start, _ := time.Parse(time.RFC3339, row["start"].(string))
 				if f.stats[sid] == nil {
 					f.stats[sid] = map[int64]float64{}
 				}
 				f.stats[sid][start.UnixMilli()] = row["sum"].(float64)
 			}
+			f.starts = append(f.starts, callStarts)
 			reply(nil)
 		default:
 			wsjson.Write(ctx, c, map[string]any{"id": id, "type": "result", "success": false,
@@ -129,10 +150,12 @@ func hours(start time.Time, kwh ...float64) []Reading {
 
 func newTestImporter(t *testing.T, srv *httptest.Server, token string) *haImporter {
 	t.Helper()
-	h, err := newHAImporter(srv.URL, token, "")
+	h, err := newHAImporter(srv.URL, token, "", false)
 	if err != nil || h == nil {
 		t.Fatalf("newHAImporter: %v %v", h, err)
 	}
+	h.readbackWait = time.Millisecond
+	h.readbackAttempts = 3
 	return h
 }
 
@@ -168,6 +191,10 @@ func TestImportFirstThenIncremental(t *testing.T) {
 	}
 	if got[t0.Add(2*time.Hour).UnixMilli()] != 6 {
 		t.Errorf("existing hour was rewritten: %v", got)
+	}
+	wantStarts := []string{t0.Add(3 * time.Hour).Format(time.RFC3339), t0.Add(4 * time.Hour).Format(time.RFC3339)}
+	if gs := fake.starts[1]; len(gs) != 2 || gs[0] != wantStarts[0] || gs[1] != wantStarts[1] {
+		t.Errorf("second import sent %v, want only %v", gs, wantStarts)
 	}
 
 	// Same data again: nothing to import.
@@ -226,23 +253,144 @@ func TestImportBadToken(t *testing.T) {
 }
 
 func TestNewHAImporterConfig(t *testing.T) {
-	if h, err := newHAImporter("", "", ""); h != nil || err != nil {
+	if h, err := newHAImporter("", "", "", false); h != nil || err != nil {
 		t.Errorf("empty URL should disable import: %v %v", h, err)
 	}
 	for name, args := range map[string][3]string{
-		"missing token":  {"http://ha:8123", "", ""},
-		"bad scheme":     {"ha:8123", "t", ""},
-		"entity-style":   {"http://ha:8123", "t", "sensor.idaho"},
-		"uppercase id":   {"http://ha:8123", "t", "Idaho:Power"},
-		"no source part": {"http://ha:8123", "t", "idaho"},
+		"missing token":    {"https://ha:8123", "", ""},
+		"bad scheme":       {"ha:8123", "t", ""},
+		"entity-style":     {"https://ha:8123", "t", "sensor.idaho"},
+		"uppercase id":     {"https://ha:8123", "t", "Idaho:Power"},
+		"no source part":   {"https://ha:8123", "t", "idaho"},
+		"leading unders.":  {"https://ha:8123", "t", "_idaho:power"},
+		"trailing unders.": {"https://ha:8123", "t", "idaho:power_"},
+		"double unders.":   {"https://ha:8123", "t", "idaho:po__wer"},
+		"plain http":       {"http://homeassistant.local:8123", "t", ""},
+		"userinfo":         {"https://user:s3cret@ha:8123", "t", ""},
+		"query credential": {"https://ha:8123/?auth=s3cret", "t", ""},
+		"malformed":        {"https://user:s3cret@ha:8123/%zz", "t", ""},
 	} {
-		if _, err := newHAImporter(args[0], args[1], args[2]); err == nil {
+		_, err := newHAImporter(args[0], args[1], args[2], false)
+		if err == nil {
 			t.Errorf("%s: expected error", name)
+		} else if strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: error leaks the credential: %v", name, err)
 		}
 	}
-	h, err := newHAImporter("https://ha.example.com/", "t", "my_src:usage")
+	if _, err := newHAImporter("http://homeassistant.local:8123", "t", "", true); err != nil {
+		t.Errorf("explicit opt-in should allow http: %v", err)
+	}
+	if _, err := newHAImporter("http://127.0.0.1:8123", "t", "", false); err != nil {
+		t.Errorf("loopback http should be allowed: %v", err)
+	}
+	h, err := newHAImporter("https://ha.example.com/", "t", "my_src:usage", false)
 	if err != nil || h.wsURL != "wss://ha.example.com/api/websocket" || h.source != "my_src" {
 		t.Errorf("got %+v, %v", h, err)
+	}
+}
+
+func TestConnectDoesNotFollowRedirects(t *testing.T) {
+	var hit bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
+	defer target.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/websocket", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+	h := newTestImporter(t, redirector, "tok")
+	if err := h.Import(context.Background(), &Usage{Readings: hours(time.Now().UTC().Truncate(time.Hour), 1)}); err == nil {
+		t.Fatal("expected the redirected connect to fail")
+	}
+	if hit {
+		t.Error("followed the redirect")
+	}
+}
+
+func TestImportNormalizesReadings(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+
+	// Shuffled, with one hour repeated: counted once, in order.
+	rs := hours(t0, 1, 2, 3)
+	shuffled := []Reading{rs[2], rs[0], rs[1], rs[1]}
+	if err := h.Import(context.Background(), &Usage{Readings: shuffled}); err != nil {
+		t.Fatal(err)
+	}
+	got := fake.stats[defaultStatisticID]
+	if len(got) != 3 || got[t0.UnixMilli()] != 1 || got[t0.Add(time.Hour).UnixMilli()] != 3 || got[t0.Add(2*time.Hour).UnixMilli()] != 6 {
+		t.Fatalf("stats = %v", got)
+	}
+	if shuffled[0].KWh != 3 {
+		t.Error("caller's slice was reordered")
+	}
+
+	// The same hour with a different value is refused.
+	bad := []Reading{{Start: t0.Add(5 * time.Hour), KWh: 1}, {Start: t0.Add(5 * time.Hour), KWh: 2}}
+	if err := h.Import(context.Background(), &Usage{Readings: bad}); err == nil {
+		t.Error("conflicting duplicate should fail")
+	}
+}
+
+func TestImportWaitsForLateMiddleHour(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+	rs := hours(t0, 1, 2, 3)
+
+	// First poll: the middle hour is still null, so only the hour before it goes in.
+	if err := h.Import(context.Background(), &Usage{Readings: []Reading{rs[0], rs[2]}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.stats[defaultStatisticID]; len(got) != 1 {
+		t.Fatalf("after first poll: %v", got)
+	}
+	// Second poll: the hour arrives and all three count exactly once.
+	if err := h.Import(context.Background(), &Usage{Readings: rs}); err != nil {
+		t.Fatal(err)
+	}
+	got := fake.stats[defaultStatisticID]
+	if len(got) != 3 || got[t0.Add(2*time.Hour).UnixMilli()] != 6 {
+		t.Fatalf("after second poll: %v", got)
+	}
+}
+
+func TestImportRefusesWrongUnit(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+	fake.set(defaultStatisticID, t0.Add(-time.Hour), 5000)
+	fake.units[defaultStatisticID] = "Wh"
+	err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1)})
+	if err == nil || !strings.Contains(err.Error(), "Wh") || fake.imports != 0 {
+		t.Fatalf("err = %v, imports = %d", err, fake.imports)
+	}
+}
+
+func TestImportRefusesRegisteredButOldStatistic(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+	// A row from over five years ago.
+	fake.set(defaultStatisticID, t0.AddDate(-6, 0, 0), 500)
+	err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1)})
+	if err == nil || !strings.Contains(err.Error(), "HA_STATISTIC_ID") || fake.imports != 0 {
+		t.Fatalf("err = %v, imports = %d", err, fake.imports)
+	}
+}
+
+func TestImportFailsWhenNotCommitted(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	fake.noCommit = true
+	err := h.Import(context.Background(), &Usage{Readings: hours(time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC), 1)})
+	if err == nil || !strings.Contains(err.Error(), "did not show up") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
@@ -256,7 +404,7 @@ func TestCycleReportsImportFailure(t *testing.T) {
 		return &Usage{Readings: hours(time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC), 1), Timezone: "America/Denver"}, nil
 	}
 
-	if cycle(okScrape, h) {
+	if cycle(context.Background(), okScrape, h) {
 		t.Fatal("cycle should fail when the import fails")
 	}
 	rec := httptest.NewRecorder()
@@ -268,17 +416,32 @@ func TestCycleReportsImportFailure(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(body["ha_import_error"].(string), "rejected HA_TOKEN") {
 		t.Errorf("usage should still be served with the import error: %d %v", rec.Code, body)
 	}
-	cache.RLock()
-	reason := scrapeUnhealthyReason()
-	cache.RUnlock()
-	if !strings.Contains(reason, "home assistant import") {
-		t.Errorf("health reason = %q", reason)
+	healthCode := func() int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/health/scrape", nil)
+		req.Header.Set("Authorization", "Bearer secret")
+		scrapeHealthHandler(rec, req)
+		return rec.Code
+	}
+	if code := healthCode(); code != http.StatusServiceUnavailable {
+		t.Errorf("/health/scrape = %d after import failure, want 503", code)
+	}
+
+	// The retry reuses the scraped data rather than hitting the portal again.
+	scrapes := 0
+	countingScrape := func() (*Usage, error) { scrapes++; return okScrape() }
+	cycle(context.Background(), countingScrape, h)
+	if scrapes != 0 {
+		t.Errorf("import retry re-scraped %d times", scrapes)
 	}
 
 	// With the right token the next cycle clears the error.
 	h2 := newTestImporter(t, srv, "right")
-	if !cycle(okScrape, h2) {
+	if !cycle(context.Background(), okScrape, h2) {
 		t.Fatal("cycle should succeed")
+	}
+	if code := healthCode(); code != http.StatusOK {
+		t.Errorf("/health/scrape = %d after recovery, want 200", code)
 	}
 	cache.RLock()
 	defer cache.RUnlock()

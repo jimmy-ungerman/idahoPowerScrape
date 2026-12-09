@@ -24,7 +24,8 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 | `API_TOKEN` | yes | Bearer token required by `/usage` and `/health/scrape` |
 | `LOOKBACK_DAYS` | no | Days of hourly data to fetch, 1-31 (default `7`) |
 | `PORT` | no | Listen port (default `5124`) |
-| `HA_URL` | no | Home Assistant base URL, e.g. `http://homeassistant.local:8123`. Unset disables the import |
+| `HA_URL` | no | Home Assistant base URL, e.g. `https://homeassistant.example.com`. Unset disables the import. Must not contain credentials or a query string |
+| `HA_ALLOW_INSECURE` | no | Set `true` to allow plain `http://` to a non-loopback host. The admin token is then sent unencrypted, so only use it on a network you trust |
 | `HA_TOKEN` | if `HA_URL` | Long-lived access token of an admin user (Profile → Security) |
 | `HA_STATISTIC_ID` | no | Statistic to import into, `source:name` (default `idaho_power:grid_consumption`) |
 
@@ -53,8 +54,11 @@ Set `HA_URL` and `HA_TOKEN` and, after each scrape, the service pushes new hours
 as an external long-term statistic (`recorder/import_statistics` over the websocket API). Each hour
 is recorded when it happened, not when it was scraped, which is what the energy dashboard needs.
 
+0. Requires Home Assistant Core **2025.11 or later** (the import metadata uses `mean_type` and
+   `unit_class`, which earlier releases reject).
 1. In Home Assistant, create a long-lived access token on an **admin** user's profile.
-2. Run the service with `HA_URL` and `HA_TOKEN` set. Within one poll the statistic
+2. Run the long-lived service (`go run .` or the container) with `HA_URL` and `HA_TOKEN` set.
+   `go run . once` only prints JSON and never imports. Within one poll the statistic
    `idaho_power:grid_consumption` appears.
 3. In **Settings → Dashboards → Energy → Add consumption**, choose **Idaho Power grid consumption**.
 
@@ -64,11 +68,17 @@ How it behaves:
   stored hour, so restarts and rescheduling are safe. Only hours newer than that are imported.
 - **First import** starts the total at zero at the oldest fetched hour. Raise `LOOKBACK_DAYS`
   (max 31) before the first run to backfill more history.
-- **Gaps.** If the service is down longer than the lookback window, those hours are missing. If
-  Home Assistant holds older statistics from before the window, the import refuses to restart the
-  total at zero (which would show as negative use) and fails with a message to raise `LOOKBACK_DAYS`
-  or delete the old statistic.
-- **Failures** are retried after 1, 5 and 15 minutes, shown as `ha_import_error` on `/usage`, and
+- **Gaps.** If the newest stored hour is up to 48 hours before the fetched window, the total
+  continues and the missing hours stay missing. If it is older, or the statistic is registered but
+  has no recent rows, the import refuses to restart the total at zero (which would show as negative
+  use) and fails. Raise `LOOKBACK_DAYS` (max 31) to cover the gap, or, if it is larger, set a new
+  `HA_STATISTIC_ID` to start a separate series and keep the old one.
+- **Late hours.** If an hour in the middle of the fetched window is still unpublished, later hours
+  wait until it arrives so none is skipped. Gaps older than 72 hours are treated as permanent.
+- **Safety checks.** The importer refuses an existing statistic that isn't a kWh sum, never
+  follows redirects, and confirms the newest hour is visible in Home Assistant before reporting
+  success. `http://` URLs are only allowed for loopback hosts unless `HA_ALLOW_INSECURE=true`.
+- **Failures** are retried after 1, 5 and 15 minutes (a failed import reuses the last scrape), shown as `ha_import_error` on `/usage`, and
   fail `/health/scrape`.
 - Only consumption is imported. Export (solar) readings are fetched but not yet imported.
 - The data lags about 3 days, so the dashboard's most recent days fill in late.

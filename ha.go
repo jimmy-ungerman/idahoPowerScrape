@@ -6,8 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
+	"net"
+	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -27,14 +31,18 @@ const (
 	// always close to the start of the fetched window.
 	baselineSlack = 48 * time.Hour
 
-	// A statistic that exists but is older than the slack is searched for this
-	// far back, to tell "first import" from "gap too large to continue safely".
-	historyLookback = 5 * 365 * 24 * time.Hour
+	// A missing hour inside the fetched window this close to the newest reading
+	// may still be published late, so nothing after it is imported yet. Older
+	// gaps are treated as permanent so one never-published hour can't block
+	// the import forever.
+	gapGrace = 72 * time.Hour
 )
 
 // externalStatisticRe matches an external statistic id: "<source>:<name>".
 // The part before the colon is the statistic's source.
-var externalStatisticRe = regexp.MustCompile(`^([a-z0-9_]+):([a-z0-9_]+)$`)
+// Each part is lowercase alphanumeric groups joined by single underscores,
+// which is what Home Assistant accepts.
+var externalStatisticRe = regexp.MustCompile(`^([a-z0-9]+(?:_[a-z0-9]+)*):([a-z0-9]+(?:_[a-z0-9]+)*)$`)
 
 // haImporter pushes hourly usage into Home Assistant's long-term statistics so
 // each hour is recorded when it happened, not when it was scraped. That is what
@@ -44,10 +52,26 @@ type haImporter struct {
 	token       string
 	statisticID string
 	source      string
+
+	// readbackAttempts and readbackWait bound how long Import waits for the
+	// recorder to commit what it accepted.
+	readbackAttempts int
+	readbackWait     time.Duration
 }
 
-// newHAImporter returns nil (import disabled) when baseURL is empty.
-func newHAImporter(baseURL, token, statisticID string) (*haImporter, error) {
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// newHAImporter returns nil (import disabled) when baseURL is empty. Plain
+// http:// is refused for non-loopback hosts unless allowInsecure is set, since
+// the admin token would cross the network unencrypted. Errors never quote
+// baseURL: it may carry credentials.
+func newHAImporter(baseURL, token, statisticID string, allowInsecure bool) (*haImporter, error) {
 	if baseURL == "" {
 		return nil, nil
 	}
@@ -63,18 +87,27 @@ func newHAImporter(baseURL, token, statisticID string) (*haImporter, error) {
 	}
 	u, err := url.Parse(baseURL)
 	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("HA_URL %q is not a valid URL", baseURL)
+		return nil, errors.New("HA_URL is not a valid URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("HA_URL must not contain credentials, a query string or a fragment")
 	}
 	switch u.Scheme {
 	case "http":
+		if !allowInsecure && !isLoopbackHost(u.Hostname()) {
+			return nil, errors.New("HA_URL uses http://, which would send HA_TOKEN unencrypted; use https:// or set HA_ALLOW_INSECURE=true for a trusted network")
+		}
 		u.Scheme = "ws"
 	case "https":
 		u.Scheme = "wss"
 	default:
-		return nil, fmt.Errorf("HA_URL %q must start with http:// or https://", baseURL)
+		return nil, errors.New("HA_URL must start with http:// or https://")
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/api/websocket"
-	return &haImporter{wsURL: u.String(), token: token, statisticID: statisticID, source: m[1]}, nil
+	return &haImporter{
+		wsURL: u.String(), token: token, statisticID: statisticID, source: m[1],
+		readbackAttempts: 10, readbackWait: 500 * time.Millisecond,
+	}, nil
 }
 
 // haConn is one authenticated websocket session.
@@ -96,7 +129,12 @@ type haMessage struct {
 }
 
 func (h *haImporter) connect(ctx context.Context) (*haConn, error) {
-	c, _, err := websocket.Dial(ctx, h.wsURL, nil)
+	// Never follow redirects: the token is sent after the handshake, and a
+	// redirect would hand it to a host the operator didn't configure.
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	c, _, err := websocket.Dial(ctx, h.wsURL, &websocket.DialOptions{HTTPClient: noRedirect})
 	if err != nil {
 		return nil, fmt.Errorf("connect to Home Assistant: %w", err)
 	}
@@ -196,6 +234,68 @@ type importStat struct {
 	Sum   float64 `json:"sum"`
 }
 
+// statMeta is the part of Home Assistant's statistics metadata we check.
+type statMeta struct {
+	StatisticID string `json:"statistic_id"`
+	Unit        string `json:"unit_of_measurement"`
+	HasSum      bool   `json:"has_sum"`
+}
+
+// metadata returns the registered metadata for id, or nil if it isn't registered.
+func (hc *haConn) metadata(ctx context.Context, id string) (*statMeta, error) {
+	var res []statMeta
+	err := hc.call(ctx, map[string]any{
+		"type":          "recorder/get_statistics_metadata",
+		"statistic_ids": []string{id},
+	}, &res)
+	if err != nil {
+		return nil, err
+	}
+	for i := range res {
+		if res[i].StatisticID == id {
+			return &res[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// normalizeReadings returns a copy sorted by start with repeated hours
+// removed, so the running total counts each hour once and in order. The same
+// hour with two different values is an error rather than a guess.
+func normalizeReadings(in []Reading) ([]Reading, error) {
+	rs := append([]Reading(nil), in...)
+	sort.SliceStable(rs, func(i, j int) bool { return rs[i].Start.Before(rs[j].Start) })
+	out := rs[:0]
+	for _, r := range rs {
+		if n := len(out); n > 0 && out[n-1].Start.Equal(r.Start) {
+			if math.Abs(out[n-1].KWh-r.KWh) > 1e-9 {
+				return nil, fmt.Errorf("conflicting readings for %s: %v and %v kWh", r.Start.UTC().Format(time.RFC3339), out[n-1].KWh, r.KWh)
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// readyPrefix returns the readings up to the first missing hour that might
+// still arrive late. Readings after such a gap are held back so the late hour
+// isn't skipped for good once the total has moved past it.
+func readyPrefix(rs []Reading) []Reading {
+	if len(rs) == 0 {
+		return rs
+	}
+	newest := rs[len(rs)-1].Start
+	for i := 1; i < len(rs); i++ {
+		if rs[i].Start.Sub(rs[i-1].Start) > time.Hour && newest.Sub(rs[i-1].Start) <= gapGrace {
+			log.Printf("home assistant: waiting for the missing hour at %s before importing later hours",
+				rs[i-1].Start.Add(time.Hour).Format(time.RFC3339))
+			return rs[:i]
+		}
+	}
+	return rs
+}
+
 // buildStats turns readings newer than lastStart into cumulative statistics
 // continuing from baseSum. Readings must be in ascending order.
 func buildStats(readings []Reading, lastStart time.Time, baseSum float64) []importStat {
@@ -215,7 +315,12 @@ func buildStats(readings []Reading, lastStart time.Time, baseSum float64) []impo
 // source of truth for where the running total left off, so the service keeps no
 // state of its own and can be restarted or rescheduled freely.
 func (h *haImporter) Import(ctx context.Context, u *Usage) error {
-	if len(u.Readings) == 0 {
+	readings, err := normalizeReadings(u.Readings)
+	if err != nil {
+		return err
+	}
+	readings = readyPrefix(readings)
+	if len(readings) == 0 {
 		return nil
 	}
 	hc, err := h.connect(ctx)
@@ -224,34 +329,36 @@ func (h *haImporter) Import(ctx context.Context, u *Usage) error {
 	}
 	defer hc.close()
 
-	first := u.Readings[0].Start
+	meta, err := hc.metadata(ctx, h.statisticID)
+	if err != nil {
+		return fmt.Errorf("read statistic metadata: %w", err)
+	}
+	if meta != nil && (meta.Unit != "kWh" || !meta.HasSum) {
+		return fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a kWh sum statistic. Use a different HA_STATISTIC_ID", h.statisticID, meta.Unit, meta.HasSum)
+	}
+
+	first := readings[0].Start
 	var lastStart time.Time // zero: nothing imported yet
 	var baseSum float64
 	last, err := hc.lastStat(ctx, h.statisticID, "hour", first.Add(-baselineSlack))
 	if err != nil {
 		return fmt.Errorf("read existing statistics: %w", err)
 	}
-	if last != nil {
+	switch {
+	case last != nil:
 		lastStart = time.UnixMilli(last.Start).UTC()
 		baseSum = *last.Sum
 		if lastStart.Before(first.Add(-time.Hour)) {
 			log.Printf("home assistant: no readings for %s to %s; those hours stay missing",
 				lastStart.Add(time.Hour).Format(time.RFC3339), first.Format(time.RFC3339))
 		}
-	} else {
-		// Nothing near the window: either a first import, or Home Assistant has
-		// older statistics we can't continue from. Importing from zero in the
-		// second case would make the running total drop and show as negative use.
-		old, err := hc.lastStat(ctx, h.statisticID, "month", time.Now().Add(-historyLookback))
-		if err != nil {
-			return fmt.Errorf("read existing statistics: %w", err)
-		}
-		if old != nil {
-			return fmt.Errorf("%s has statistics older than the fetched window; raise LOOKBACK_DAYS to cover the gap or remove the old statistic in Home Assistant", h.statisticID)
-		}
+	case meta != nil:
+		// Registered, but nothing near the window. Importing from zero would
+		// make the running total drop and show as negative use.
+		return fmt.Errorf("%s has statistics older than the fetched window; raise LOOKBACK_DAYS to cover the gap, or set a new HA_STATISTIC_ID to start a separate series and keep the old one", h.statisticID)
 	}
 
-	stats := buildStats(u.Readings, lastStart, baseSum)
+	stats := buildStats(readings, lastStart, baseSum)
 	if len(stats) == 0 {
 		log.Print("home assistant: already up to date")
 		return nil
@@ -272,6 +379,27 @@ func (h *haImporter) Import(ctx context.Context, u *Usage) error {
 	if err != nil {
 		return fmt.Errorf("import statistics: %w", err)
 	}
-	log.Printf("home assistant: imported %d hours to %s (running total %.3f kWh)", len(stats), h.statisticID, stats[len(stats)-1].Sum)
+	// Home Assistant only queues the write, so confirm the newest hour landed
+	// before calling the import done.
+	want := stats[len(stats)-1]
+	wantStart, _ := time.Parse(time.RFC3339, want.Start)
+	for i := 0; ; i++ {
+		got, err := hc.lastStat(ctx, h.statisticID, "hour", wantStart)
+		if err != nil {
+			return fmt.Errorf("verify import: %w", err)
+		}
+		if got != nil && got.Start == wantStart.UnixMilli() && math.Abs(*got.Sum-want.Sum) < 1e-6 {
+			break
+		}
+		if i+1 >= h.readbackAttempts {
+			return fmt.Errorf("Home Assistant accepted the import but %s did not show up; will retry", h.statisticID)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(h.readbackWait):
+		}
+	}
+	log.Printf("home assistant: imported %d hours to %s (running total %.3f kWh)", len(stats), h.statisticID, want.Sum)
 	return nil
 }
