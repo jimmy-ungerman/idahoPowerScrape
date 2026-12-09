@@ -27,6 +27,7 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 | `HA_URL` | no | Home Assistant base URL, e.g. `https://homeassistant.example.com`. Unset disables the import. Must not contain credentials or a query string |
 | `HA_ALLOW_INSECURE` | no | Set `true` to allow plain `http://` to a non-loopback host. The admin token is then sent unencrypted, so only use it on a network you trust |
 | `HA_TOKEN` | if `HA_URL` | Long-lived access token of an admin user (Profile → Security) |
+| `HA_COST_STATISTIC_ID` | no | Cost statistic, `source:name` with the same source as `HA_STATISTIC_ID` (default `<source>:grid_cost`). Set `off` to disable the cost import |
 | `HA_STATISTIC_ID` | no | Statistic to import into, `source:name` (default `idaho_power:grid_consumption`) |
 
 ## Endpoints
@@ -82,3 +83,26 @@ How it behaves:
   fail `/health/scrape`.
 - Only consumption is imported. Export (solar) readings are fetched but not yet imported.
 - The data lags about 3 days, so the dashboard's most recent days fill in late.
+
+## Cost
+
+With the import enabled, a second statistic, `idaho_power:grid_cost` (USD), is imported from the
+same hours. Idaho Power's residential price is tiered per month (rates in `pricing.go`, from
+[the pricing page](https://idahopower.com/accounts-service/understand-your-bill/pricing/idaho-pricing/for-your-home/)),
+so each hour is priced at the tier the month-to-date total had reached:
+
+- Tier 1 up to 800 kWh, tier 2 to 2,000 kWh, tier 3 above, with separate summer (June-September)
+  and non-summer prices. A tier-crossing hour is split.
+- Added to every kWh: the Power Cost (0.5392¢) and Fixed Cost (0.0330¢) adjustments, the Idaho kWh
+  tax (0.0922¢) and the BPA credit (-0.0308¢). The Energy Efficiency Services rider (2.35%) applies
+  to the service charge plus the tiered energy. The tax, credit and rider rates are not published on
+  the pricing page; they were fitted from the Nov 3 and Dec 3 2026 bills, whose totals the cost
+  reproduces within a cent.
+- The $15.00 service charge (plus its rider) lands on the first hour of each calendar month. The
+  first import of a part-month does not get one.
+- Months are calendar months, not your meter-read cycle (reads fall around the 1st but vary), so
+  the tier reset can differ from the bill by a few days.
+
+In **Settings → Dashboards → Energy**, edit the grid consumption entry, choose **Use an entity
+tracking the total costs** and pick **Idaho Power grid cost**. Home Assistant's currency must be USD.
+Rates change each year: update `pricing.go` when they do.

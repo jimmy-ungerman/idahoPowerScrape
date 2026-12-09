@@ -23,6 +23,10 @@ const (
 	defaultStatisticID = "idaho_power:grid_consumption"
 	statisticName      = "Idaho Power grid consumption"
 
+	defaultCostStatisticID = "idaho_power:grid_cost"
+	costStatisticName      = "Idaho Power grid cost"
+	costUnit               = "USD"
+
 	// haReadLimit bounds a single websocket message from Home Assistant.
 	haReadLimit = 8 << 20
 
@@ -52,6 +56,10 @@ type haImporter struct {
 	token       string
 	statisticID string
 	source      string
+
+	// costID, if set, is a second statistic of the cost in USD, priced from the
+	// tiered rates in pricing.go. Empty disables it.
+	costID string
 
 	// readbackAttempts and readbackWait bound how long Import waits for the
 	// recorder to commit what it accepted.
@@ -108,6 +116,24 @@ func newHAImporter(baseURL, token, statisticID string, allowInsecure bool) (*haI
 		wsURL: u.String(), token: token, statisticID: statisticID, source: m[1],
 		readbackAttempts: 10, readbackWait: 500 * time.Millisecond,
 	}, nil
+}
+
+// withCost enables the cost statistic. An empty id disables it.
+func (h *haImporter) withCost(id string) error {
+	if id != "" {
+		m := externalStatisticRe.FindStringSubmatch(id)
+		if m == nil {
+			return fmt.Errorf("HA_COST_STATISTIC_ID %q must look like source:name (lowercase letters, digits, underscores)", id)
+		}
+		if m[1] != h.source {
+			return fmt.Errorf("HA_COST_STATISTIC_ID must use the same source %q as HA_STATISTIC_ID", h.source)
+		}
+		if id == h.statisticID {
+			return errors.New("HA_COST_STATISTIC_ID must differ from HA_STATISTIC_ID")
+		}
+	}
+	h.costID = id
+	return nil
 }
 
 // haConn is one authenticated websocket session.
@@ -329,6 +355,21 @@ func (h *haImporter) Import(ctx context.Context, u *Usage) error {
 	}
 	defer hc.close()
 
+	if err := h.importConsumption(ctx, hc, readings); err != nil {
+		return err
+	}
+	if h.costID == "" {
+		return nil
+	}
+	loc, err := time.LoadLocation(u.Timezone)
+	if err != nil {
+		return fmt.Errorf("timezone %q: %w", u.Timezone, err)
+	}
+	return h.importCost(ctx, hc, loc, readings)
+}
+
+// importConsumption adds the kWh hours Home Assistant doesn't have yet.
+func (h *haImporter) importConsumption(ctx context.Context, hc *haConn, readings []Reading) error {
 	meta, err := hc.metadata(ctx, h.statisticID)
 	if err != nil {
 		return fmt.Errorf("read statistic metadata: %w", err)
@@ -363,36 +404,47 @@ func (h *haImporter) Import(ctx context.Context, u *Usage) error {
 		log.Print("home assistant: already up to date")
 		return nil
 	}
-	err = hc.call(ctx, map[string]any{
-		"type": "recorder/import_statistics",
-		"metadata": map[string]any{
-			"mean_type":           0,
-			"has_sum":             true,
-			"name":                statisticName,
-			"source":              h.source,
-			"statistic_id":        h.statisticID,
-			"unit_class":          "energy",
-			"unit_of_measurement": "kWh",
-		},
-		"stats": stats,
-	}, nil)
-	if err != nil {
+	md := map[string]any{
+		"mean_type":           0,
+		"has_sum":             true,
+		"name":                statisticName,
+		"source":              h.source,
+		"statistic_id":        h.statisticID,
+		"unit_class":          "energy",
+		"unit_of_measurement": "kWh",
+	}
+	if err := h.commit(ctx, hc, md, stats); err != nil {
+		return err
+	}
+	want := stats[len(stats)-1]
+	log.Printf("home assistant: imported %d hours to %s (running total %.3f kWh)", len(stats), h.statisticID, want.Sum)
+	return nil
+}
+
+// commit imports stats and waits for the recorder to commit the newest row.
+// Home Assistant only queues the write, so confirm the newest hour landed
+// before calling the import done.
+func (h *haImporter) commit(ctx context.Context, hc *haConn, metadata map[string]any, stats []importStat) error {
+	id := metadata["statistic_id"].(string)
+	if err := hc.call(ctx, map[string]any{
+		"type":     "recorder/import_statistics",
+		"metadata": metadata,
+		"stats":    stats,
+	}, nil); err != nil {
 		return fmt.Errorf("import statistics: %w", err)
 	}
-	// Home Assistant only queues the write, so confirm the newest hour landed
-	// before calling the import done.
 	want := stats[len(stats)-1]
 	wantStart, _ := time.Parse(time.RFC3339, want.Start)
 	for i := 0; ; i++ {
-		got, err := hc.lastStat(ctx, h.statisticID, "hour", wantStart)
+		got, err := hc.lastStat(ctx, id, "hour", wantStart)
 		if err != nil {
 			return fmt.Errorf("verify import: %w", err)
 		}
 		if got != nil && got.Start == wantStart.UnixMilli() && math.Abs(*got.Sum-want.Sum) < 1e-6 {
-			break
+			return nil
 		}
 		if i+1 >= h.readbackAttempts {
-			return fmt.Errorf("Home Assistant accepted the import but %s did not show up; will retry", h.statisticID)
+			return fmt.Errorf("Home Assistant accepted the import but %s did not show up; will retry", id)
 		}
 		select {
 		case <-ctx.Done():
@@ -400,6 +452,125 @@ func (h *haImporter) Import(ctx context.Context, u *Usage) error {
 		case <-time.After(h.readbackWait):
 		}
 	}
-	log.Printf("home assistant: imported %d hours to %s (running total %.3f kWh)", len(stats), h.statisticID, want.Sum)
+}
+
+type changeRow struct {
+	Start  int64    `json:"start"`
+	Change *float64 `json:"change"`
+}
+
+// hourlyChanges returns the kWh used in each stored hour from `from` onward,
+// keyed by hour start in epoch milliseconds.
+func (hc *haConn) hourlyChanges(ctx context.Context, id string, from time.Time) (map[int64]float64, error) {
+	var res map[string][]changeRow
+	err := hc.call(ctx, map[string]any{
+		"type":          "recorder/statistics_during_period",
+		"start_time":    from.UTC().Format(time.RFC3339),
+		"statistic_ids": []string{id},
+		"period":        "hour",
+		"types":         []string{"change"},
+	}, &res)
+	if err != nil {
+		return nil, err
+	}
+	out := map[int64]float64{}
+	for _, r := range res[id] {
+		if r.Change != nil {
+			out[r.Start] = *r.Change
+		}
+	}
+	return out, nil
+}
+
+// importCost prices the hours of the consumption statistic that the cost
+// statistic doesn't cover yet. Tiers depend on the month's running total, so
+// each hour is priced from the stored consumption of its calendar month, and
+// the service charge is added at the first hour of each month.
+func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Location, readings []Reading) error {
+	meta, err := hc.metadata(ctx, h.costID)
+	if err != nil {
+		return fmt.Errorf("read cost statistic metadata: %w", err)
+	}
+	if meta != nil && (meta.Unit != costUnit || !meta.HasSum) {
+		return fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a %s sum statistic. Use a different HA_COST_STATISTIC_ID", h.costID, meta.Unit, meta.HasSum, costUnit)
+	}
+
+	first := readings[0].Start
+	var lastStart time.Time
+	var baseSum float64
+	last, err := hc.lastStat(ctx, h.costID, "hour", first.Add(-baselineSlack))
+	if err != nil {
+		return fmt.Errorf("read existing cost statistics: %w", err)
+	}
+	switch {
+	case last != nil:
+		lastStart = time.UnixMilli(last.Start).UTC()
+		baseSum = *last.Sum
+	case meta != nil:
+		return fmt.Errorf("%s has statistics older than the fetched window; set a new HA_COST_STATISTIC_ID to start a separate series", h.costID)
+	}
+
+	// Price from the start of the first unpriced hour's month so the tier
+	// position is right even when the window starts mid-month.
+	t0 := first
+	for _, r := range readings {
+		if r.Start.After(lastStart) {
+			t0 = r.Start
+			break
+		}
+	}
+	t0 = t0.In(loc)
+	monthStart := time.Date(t0.Year(), t0.Month(), 1, 0, 0, 0, 0, loc)
+	changes, err := hc.hourlyChanges(ctx, h.statisticID, monthStart)
+	if err != nil {
+		return fmt.Errorf("read consumption statistics: %w", err)
+	}
+	starts := make([]int64, 0, len(changes))
+	for s := range changes {
+		starts = append(starts, s)
+	}
+	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
+
+	var stats []importStat
+	sum := baseSum
+	var curMonth time.Month
+	var mtd float64
+	for _, s := range starts {
+		t := time.UnixMilli(s).In(loc)
+		if t.Month() != curMonth {
+			curMonth, mtd = t.Month(), 0
+		}
+		kwh := changes[s]
+		cost := energyCost(t.Month(), mtd, kwh)
+		if kwh > 0 {
+			mtd += kwh
+		}
+		if !t.UTC().After(lastStart) {
+			continue
+		}
+		// The service charge goes on the first hour of the billing month. A
+		// first import that starts mid-month gets none for that part-month.
+		if t.Day() == 1 && t.Hour() == 0 {
+			cost += serviceCharge()
+		}
+		sum += cost
+		stats = append(stats, importStat{Start: t.UTC().Format(time.RFC3339), State: sum, Sum: sum})
+	}
+	if len(stats) == 0 {
+		return nil
+	}
+	md := map[string]any{
+		"mean_type":           0,
+		"has_sum":             true,
+		"name":                costStatisticName,
+		"source":              h.source,
+		"statistic_id":        h.costID,
+		"unit_class":          nil,
+		"unit_of_measurement": costUnit,
+	}
+	if err := h.commit(ctx, hc, md, stats); err != nil {
+		return err
+	}
+	log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), h.costID, sum)
 	return nil
 }
