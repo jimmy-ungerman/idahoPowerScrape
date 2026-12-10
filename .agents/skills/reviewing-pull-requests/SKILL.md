@@ -114,12 +114,34 @@ negative or doubled energy in the dashboard and is hard to repair.
 
 ### 6. Tests
 
-- `go test -race ./...` and `go vet ./...` are what CI runs. New logic in `ha.go`, `pricing.go`
-  or `client.go` without a test in the matching `_test.go` is worth a finding when the logic has a
-  branch that can fail silently.
-- Tests must be deterministic: no real network, no real clock where the result depends on the
-  date (pass `time.Time` in, as `MonthToDate` does), no sleeps to wait for goroutines.
-- Prefer a table test with the boundary cases over a single happy-path assertion.
+`go test -race ./...` and `go vet ./...` are what CI runs, and both can pass with tests that cannot
+fail. Check that each changed branch is protected, not just covered.
+
+- **Coverage of new logic.** New logic in `ha.go`, `pricing.go` or `client.go` without a test in the
+  matching `_test.go` is worth a finding when the logic has a branch that can fail silently.
+- **Would it fail?** For each new test, name the line of production code whose removal or inversion
+  makes it fail. If you cannot, the test does not protect that line. The `test-reviewer` agent
+  (`.agents/agents/test-reviewer.md`) does this by mutating a scratch copy; run it on any PR that
+  adds or changes tests, and on any PR that adds logic without them.
+- **Assertions depend on the branch.** Flag tests that only assert "no panic", "ran once", or
+  `err != nil` where the error text or type distinguishes the failure, and comments or names that
+  promise an outcome (the other device still imports, the total continues) that nothing asserts.
+- **Expected money is worked out by hand.** An absolute dollar amount copied from `energyCost` or
+  `serviceCharge` output proves nothing. Show the arithmetic in a comment. Relational checks
+  (parts sum to the whole, a clamp equals the zero case) may call the function.
+- **Deterministic.** No real network, no real clock where the result depends on the date (pass
+  `time.Time` in, as `MonthToDate` does), no sleeps or short real timeouts to wait on goroutines.
+  Use an already-done context or a hook on the fake instead.
+- **Setup errors are checked.** A discarded error from fixture setup (`withDevices`, `withVM`,
+  `json.Unmarshal`) can make a test pass for the wrong reason.
+- **Boundaries.** Prefer a table test with each side of every threshold (tier limits, summer
+  months, 48h gap, 72h late hour, poll and retry delays) over one happy-path assertion.
+- **Hard rules have a test.** Secrets stripped from errors, redirects refused, a stale series
+  failing rather than restarting at zero, newest-hour readback, no network call under the `cache`
+  lock. A change near one of these without a test that would catch its removal is blocking.
+- **Fakes track the real shape.** If parsing or request shapes changed, the `httptest` fake
+  (`fakeIdahoPower`, `fakeHA`, `newFakeVM`) must change with them, and the PR should say how the
+  change was checked against the real portal.
 
 ## Commits and release
 
