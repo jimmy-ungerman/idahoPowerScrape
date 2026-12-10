@@ -491,7 +491,7 @@ func TestPollDelay(t *testing.T) {
 		want     time.Duration
 	}{
 		{"fresh scrape waits a full interval", 0, 0, pollInterval},
-		{"age just under an interval", 0, time.Second, pollInterval - time.Second},
+		{"scrape one second old waits the rest of the interval", 0, time.Second, pollInterval - time.Second},
 		{"retry reused a scrape 5h old", 0, 5 * time.Hour, time.Hour},
 		{"one minute left", 0, pollInterval - time.Minute, time.Minute},
 		{"less than the first retry delay left is raised to it", 0, pollInterval - time.Second, retryDelays[0]},
