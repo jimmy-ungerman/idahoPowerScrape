@@ -238,3 +238,10 @@ func TestParseDeviceCosts(t *testing.T) {
 		t.Error("devices without the house cost statistic accepted")
 	}
 }
+
+func TestEnergyCostNegativeBefore(t *testing.T) {
+	// A negative month-to-date is clamped to zero, so it prices like a fresh month.
+	if got, want := energyCost(time.March, -100, 100), energyCost(time.March, 0, 100); !near(got, want) {
+		t.Errorf("negative before = %v, want %v", got, want)
+	}
+}

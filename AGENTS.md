@@ -55,6 +55,9 @@ There is no Makefile, linter config, or formatter config beyond `gofmt`. Go vers
   too.
 - Prefer table tests with boundary cases over a single happy-path assertion. New logic in
   `ha.go`, `pricing.go`, or `client.go` with a branch that can fail silently needs a test.
+- A test must fail if the code it covers is wrong. After writing or changing tests, run the
+  `test-reviewer` agent (`.agents/agents/test-reviewer.md`); it mutates a scratch copy of the
+  repo and reports tests that still pass. Coverage percentage alone does not count.
 - The login flow is tested against a local fake, never the real site. A change to parsing
   (`goquery` selectors, form fields, redirect handling) should say in the PR how it was checked
   against the real portal.

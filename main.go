@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -73,6 +74,19 @@ func nextDelay(failures int) time.Duration {
 		return retryDelays[failures-1]
 	}
 	return pollInterval
+}
+
+// pollDelay is the wait before the next cycle. After a success a retry may have
+// reused an older scrape, so the wait shrinks to keep the poll cadence anchored
+// to when the portal was last read, but never below the first retry delay.
+func pollDelay(failures int, age time.Duration) time.Duration {
+	delay := nextDelay(failures)
+	if failures == 0 {
+		if d := pollInterval - age; d < delay {
+			delay = max(d, retryDelays[0])
+		}
+	}
+	return delay
 }
 
 // refresh runs one scrape and records the result. It reports success.
@@ -145,17 +159,10 @@ func poll(ctx context.Context, cycle func() bool) {
 		} else {
 			failures++
 		}
-		delay := nextDelay(failures)
-		if failures == 0 {
-			// A retry may have reused an older scrape; keep the poll cadence
-			// anchored to when the portal was last read.
-			cache.RLock()
-			age := time.Since(cache.updatedAt)
-			cache.RUnlock()
-			if d := pollInterval - age; d < delay {
-				delay = max(d, retryDelays[0])
-			}
-		}
+		cache.RLock()
+		age := time.Since(cache.updatedAt)
+		cache.RUnlock()
+		delay := pollDelay(failures, age)
 		select {
 		case <-ctx.Done():
 			return
@@ -331,6 +338,62 @@ func newMux() *http.ServeMux {
 	return mux
 }
 
+// runOnce scrapes once and writes the usage to w as indented JSON.
+func runOnce(w io.Writer, username, password string, days int) error {
+	u, err := scrape(username, password, days)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(u)
+}
+
+// configureImporter builds the Home Assistant importer from the environment. It
+// returns a nil importer when HA_URL is unset. days is the scrape lookback; with
+// an importer it is raised so readings held back behind a late hour stay in the
+// fetched window until the gap fills or expires.
+func configureImporter(days int) (*haImporter, int, error) {
+	importer, err := newHAImporter(os.Getenv("HA_URL"), os.Getenv("HA_TOKEN"), os.Getenv("HA_STATISTIC_ID"), os.Getenv("HA_ALLOW_INSECURE") == "true")
+	if err != nil || importer == nil {
+		return nil, days, err
+	}
+	if min := int(gapGrace/(24*time.Hour)) + 2; days < min {
+		days = min
+	}
+	costID := os.Getenv("HA_COST_STATISTIC_ID")
+	switch costID {
+	case "":
+		costID = importer.source + ":grid_cost"
+	case "off":
+		costID = ""
+	}
+	if err := importer.withCost(costID); err != nil {
+		return nil, days, err
+	}
+	devs, err := parseDeviceCosts(os.Getenv("HA_DEVICE_COSTS"), importer.source)
+	if err == nil {
+		err = importer.withDevices(devs)
+	}
+	if err == nil {
+		err = importer.withVM(os.Getenv("VM_URL"))
+	}
+	if err == nil {
+		var vmDevs []deviceCost
+		if vmDevs, err = parseVMDevices(os.Getenv("VM_DEVICES"), importer.source); err == nil {
+			if len(vmDevs) > 0 && importer.vm == nil {
+				err = errors.New("VM_DEVICES needs VM_URL")
+			} else {
+				err = importer.withDevices(vmDevs)
+			}
+		}
+	}
+	if err != nil {
+		return nil, days, err
+	}
+	return importer, days, nil
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "health" {
 		if err := healthcheck("http://127.0.0.1:" + listenPort() + "/health"); err != nil {
@@ -343,13 +406,9 @@ func main() {
 	password := os.Getenv("IDAHO_POWER_PASSWORD")
 	if len(os.Args) > 1 && os.Args[1] == "once" {
 		// One-off scrape printed as JSON, for trying credentials without the server.
-		u, err := scrape(username, password, lookbackDays())
-		if err != nil {
+		if err := runOnce(os.Stdout, username, password, lookbackDays()); err != nil {
 			log.Fatal(err)
 		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(u)
 		return
 	}
 	if os.Getenv("API_TOKEN") == "" {
@@ -358,49 +417,13 @@ func main() {
 	if username == "" || password == "" {
 		log.Println("IDAHO_POWER_USERNAME or IDAHO_POWER_PASSWORD is unset; scrapes will fail to log in")
 	}
-	days := lookbackDays()
-	importer, err := newHAImporter(os.Getenv("HA_URL"), os.Getenv("HA_TOKEN"), os.Getenv("HA_STATISTIC_ID"), os.Getenv("HA_ALLOW_INSECURE") == "true")
+	importer, days, err := configureImporter(lookbackDays())
 	if err != nil {
 		log.Fatal(err)
 	}
 	if importer == nil {
 		log.Println("HA_URL is unset; not importing into Home Assistant")
 	} else {
-		// Readings held back behind a late hour must stay in the fetched window
-		// until the gap fills or expires.
-		if min := int(gapGrace/(24*time.Hour)) + 2; days < min {
-			days = min
-		}
-		costID := os.Getenv("HA_COST_STATISTIC_ID")
-		switch costID {
-		case "":
-			costID = importer.source + ":grid_cost"
-		case "off":
-			costID = ""
-		}
-		if err := importer.withCost(costID); err != nil {
-			log.Fatal(err)
-		}
-		devs, err := parseDeviceCosts(os.Getenv("HA_DEVICE_COSTS"), importer.source)
-		if err == nil {
-			err = importer.withDevices(devs)
-		}
-		if err == nil {
-			err = importer.withVM(os.Getenv("VM_URL"))
-		}
-		if err == nil {
-			var vmDevs []deviceCost
-			if vmDevs, err = parseVMDevices(os.Getenv("VM_DEVICES"), importer.source); err == nil {
-				if len(vmDevs) > 0 && importer.vm == nil {
-					err = errors.New("VM_DEVICES needs VM_URL")
-				} else {
-					err = importer.withDevices(vmDevs)
-				}
-			}
-		}
-		if err != nil {
-			log.Fatal(err)
-		}
 		log.Printf("importing into Home Assistant as %s (cost: %q, %d devices)", importer.statisticID, importer.costID, len(importer.devices))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -17,14 +17,15 @@ import (
 // fakeHA is an in-memory Home Assistant: websocket auth, statistics_during_period
 // and import_statistics, storing rows by hour start in epoch ms.
 type fakeHA struct {
-	mu       sync.Mutex
-	token    string
-	stats    map[string]map[int64]float64 // statistic_id -> start ms -> sum
-	metadata []map[string]any             // metadata of each import call
-	imports  int
-	starts   [][]string        // start of each row, per import call
-	units    map[string]string // registered statistic_id -> unit
-	noCommit bool              // accept imports but never store them
+	mu           sync.Mutex
+	token        string
+	stats        map[string]map[int64]float64 // statistic_id -> start ms -> sum
+	metadata     []map[string]any             // metadata of each import call
+	imports      int
+	starts       [][]string        // start of each row, per import call
+	units        map[string]string // registered statistic_id -> unit
+	noCommit     bool              // accept imports but never store them
+	holdReadback func()            // if set, called instead of answering a statistics query made after an import
 }
 
 func newFakeHA(token string) (*fakeHA, *httptest.Server) {
@@ -79,6 +80,12 @@ func (f *fakeHA) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		switch msg["type"] {
 		case "recorder/statistics_during_period":
+			if f.imports > 0 && f.holdReadback != nil {
+				// Never reply: the client is left blocked reading the readback.
+				f.holdReadback()
+				f.mu.Unlock()
+				continue
+			}
 			sid := msg["statistic_ids"].([]any)[0].(string)
 			from, _ := time.Parse(time.RFC3339, msg["start_time"].(string))
 			period := msg["period"].(string)
@@ -490,5 +497,536 @@ func TestCyclePublishesMonthToDate(t *testing.T) {
 	json.NewDecoder(rec.Body).Decode(&body)
 	if body["month_to_date_kwh"] != 5.0 || body["month_to_date_month"] != monthStart.Format("2006-01") {
 		t.Errorf("month-to-date in /usage = %v for %v", body["month_to_date_kwh"], body["month_to_date_month"])
+	}
+}
+
+// rawWAServer starts a websocket server that accepts a connection and runs fn on
+// it. Unlike fakeHA it performs no authentication, so tests can drive connect()'s
+// greeting and auth-reply error paths and call()'s failure modes.
+func rawWAServer(t *testing.T, fn func(ctx context.Context, c *websocket.Conn)) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		fn(r.Context(), c)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// haAuthHandshake performs the Home Assistant auth handshake on an accepted
+// connection, so a test can then exercise post-auth behavior.
+func haAuthHandshake(ctx context.Context, c *websocket.Conn, token string) {
+	wsjson.Write(ctx, c, map[string]string{"type": "auth_required"})
+	var auth map[string]string
+	if wsjson.Read(ctx, c, &auth) != nil {
+		return
+	}
+	if auth["access_token"] != token {
+		wsjson.Write(ctx, c, map[string]string{"type": "auth_invalid", "message": "Invalid access token"})
+		return
+	}
+	wsjson.Write(ctx, c, map[string]string{"type": "auth_ok"})
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"localhost", true},
+		{"LOCALHOST", true},
+		{"127.0.0.1", true},
+		{"127.9.9.9", true},
+		{"::1", true},
+		{"example.com", false},
+		{"192.168.1.1", false},
+		{"0.0.0.0", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := isLoopbackHost(c.host); got != c.want {
+			t.Errorf("isLoopbackHost(%q) = %v, want %v", c.host, got, c.want)
+		}
+	}
+}
+
+func TestNewHAImporterRejectsOtherSchemes(t *testing.T) {
+	if _, err := newHAImporter("ftp://ha:8123", "t", "", false); err == nil || !strings.Contains(err.Error(), "must start with http:// or https://") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestConnectErrors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unexpected greeting", func(t *testing.T) {
+		srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+			wsjson.Write(ctx, c, map[string]string{"type": "hello"})
+		})
+		h := newTestImporter(t, srv, "tok")
+		if _, err := h.connect(ctx); err == nil || !strings.Contains(err.Error(), "unexpected Home Assistant greeting") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("greeting read error", func(t *testing.T) {
+		srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+			// Close without sending a greeting.
+		})
+		h := newTestImporter(t, srv, "tok")
+		if _, err := h.connect(ctx); err == nil || !strings.Contains(err.Error(), "read Home Assistant greeting") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("auth reply read error", func(t *testing.T) {
+		srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+			wsjson.Write(ctx, c, map[string]string{"type": "auth_required"})
+			var auth map[string]string
+			wsjson.Read(ctx, c, &auth)
+			// Close without sending the auth reply.
+		})
+		h := newTestImporter(t, srv, "tok")
+		if _, err := h.connect(ctx); err == nil || !strings.Contains(err.Error(), "read Home Assistant auth reply") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("unexpected auth reply", func(t *testing.T) {
+		srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+			wsjson.Write(ctx, c, map[string]string{"type": "auth_required"})
+			var auth map[string]string
+			wsjson.Read(ctx, c, &auth)
+			wsjson.Write(ctx, c, map[string]string{"type": "auth_expired"})
+		})
+		h := newTestImporter(t, srv, "tok")
+		if _, err := h.connect(ctx); err == nil || !strings.Contains(err.Error(), "unexpected Home Assistant auth reply") {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+func TestCallSkipsForeignAndReportsFailures(t *testing.T) {
+	ctx := context.Background()
+	// A result for a different id is skipped; a failed result without an error
+	// object reports "<type> failed".
+	srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+		haAuthHandshake(ctx, c, "tok")
+		var msg map[string]any
+		if wsjson.Read(ctx, c, &msg) != nil {
+			return
+		}
+		id := msg["id"]
+		wsjson.Write(ctx, c, map[string]any{"id": 999, "type": "result", "success": true, "result": nil})
+		wsjson.Write(ctx, c, map[string]any{"id": id, "type": "result", "success": false})
+	})
+	h := newTestImporter(t, srv, "tok")
+	hc, err := h.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	err = hc.call(ctx, map[string]any{"type": "test/command"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "test/command failed") {
+		t.Errorf("err = %v, want 'test/command failed'", err)
+	}
+}
+
+func TestCallReportsServerError(t *testing.T) {
+	_, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	hc, err := h.connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	// fakeHA answers an unknown command with an error object.
+	err = hc.call(context.Background(), map[string]any{"type": "bogus/command"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "unknown_command") {
+		t.Errorf("err = %v, want the server error code", err)
+	}
+}
+
+func TestCallReadError(t *testing.T) {
+	srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+		haAuthHandshake(ctx, c, "tok")
+		var msg map[string]any
+		wsjson.Read(ctx, c, &msg) // consume the command, then close without replying
+	})
+	h := newTestImporter(t, srv, "tok")
+	hc, err := h.connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	err = hc.call(context.Background(), map[string]any{"type": "test/command"}, nil)
+	if err == nil {
+		t.Fatal("expected a read error when the server closes without replying")
+	}
+	// A transport failure, not a reported command failure.
+	if strings.Contains(err.Error(), "test/command") {
+		t.Errorf("err = %v, want a websocket read error", err)
+	}
+}
+
+func TestImportConsumptionCallErrors(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+
+	t.Run("metadata read error", func(t *testing.T) {
+		srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+			haAuthHandshake(ctx, c, "tok")
+			var msg map[string]any
+			wsjson.Read(ctx, c, &msg) // consume the metadata command, then close
+		})
+		h := newTestImporter(t, srv, "tok")
+		err := h.Import(ctx, &Usage{Readings: hours(t0, 1)})
+		if err == nil || !strings.Contains(err.Error(), "read statistic metadata") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("lastStat read error", func(t *testing.T) {
+		srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+			haAuthHandshake(ctx, c, "tok")
+			var msg map[string]any
+			if wsjson.Read(ctx, c, &msg) == nil {
+				// Answer the metadata command with an empty list, then close.
+				wsjson.Write(ctx, c, map[string]any{"id": msg["id"], "type": "result", "success": true, "result": []any{}})
+			}
+			var msg2 map[string]any
+			wsjson.Read(ctx, c, &msg2) // consume the lastStat command, then close
+		})
+		h := newTestImporter(t, srv, "tok")
+		err := h.Import(ctx, &Usage{Readings: hours(t0, 1)})
+		if err == nil || !strings.Contains(err.Error(), "read existing statistics") {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+func TestCostBaseErrors(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+
+	t.Run("wrong unit", func(t *testing.T) {
+		fake, srv := newFakeHA("tok")
+		defer srv.Close()
+		h := newCostImporter(t, srv)
+		fake.units["idaho_power:grid_cost"] = "kWh" // the cost statistic must be USD
+		err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "America/Denver"})
+		if err == nil || !strings.Contains(err.Error(), "must be a USD sum statistic") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("older than window", func(t *testing.T) {
+		fake, srv := newFakeHA("tok")
+		defer srv.Close()
+		h := newCostImporter(t, srv)
+		fake.set("idaho_power:grid_cost", t0.AddDate(-6, 0, 0), 500)
+		fake.units["idaho_power:grid_cost"] = "USD"
+		err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "America/Denver"})
+		if err == nil || !strings.Contains(err.Error(), "statistics older than the fetched window") {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+func TestWithDevicesCollisions(t *testing.T) {
+	base := func() *haImporter {
+		return &haImporter{
+			statisticID: "idaho_power:grid_consumption",
+			source:      "idaho_power",
+			costID:      "idaho_power:grid_cost",
+		}
+	}
+	cases := []struct {
+		name string
+		dev  deviceCost
+	}{
+		{"cost id collides", deviceCost{name: "grid_cost", costID: "idaho_power:grid_cost", source: "sensor.a"}},
+		{"statistic id collides", deviceCost{name: "x", costID: "idaho_power:grid_consumption", source: "sensor.a"}},
+		{"source collides", deviceCost{name: "x", costID: "idaho_power:other_cost", source: "idaho_power:grid_consumption"}},
+		{"energy id collides with statistic", deviceCost{name: "x", costID: "idaho_power:x_cost", source: "sensor.a", energyID: "idaho_power:grid_consumption"}},
+		{"energy id collides with cost", deviceCost{name: "x", costID: "idaho_power:x_cost", source: "sensor.a", energyID: "idaho_power:grid_cost"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := base()
+			if err := h.withDevices([]deviceCost{c.dev}); err == nil {
+				t.Error("expected a collision error")
+			}
+		})
+	}
+	// A device name used twice across calls.
+	h := base()
+	if err := h.withDevices([]deviceCost{{name: "rack", costID: "idaho_power:rack_cost", source: "sensor.a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.withDevices([]deviceCost{{name: "rack", costID: "idaho_power:rack_cost", source: "sensor.b"}}); err == nil {
+		t.Error("expected a duplicate device error")
+	}
+}
+
+func TestWithVMInvalidURL(t *testing.T) {
+	h := &haImporter{statisticID: "idaho_power:grid_consumption", source: "idaho_power"}
+	if err := h.withVM("ftp://x"); err == nil {
+		t.Error("expected an error for a non-http VM_URL")
+	}
+	if h.vm != nil {
+		t.Error("vm should not be set after a failed withVM")
+	}
+}
+
+func TestImportEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+
+	t.Run("no readings is a no-op", func(t *testing.T) {
+		fake, srv := newFakeHA("tok")
+		defer srv.Close()
+		h := newTestImporter(t, srv, "tok")
+		if err := h.Import(ctx, &Usage{}); err != nil {
+			t.Errorf("empty usage: %v", err)
+		}
+		if fake.imports != 0 {
+			t.Error("imported with no readings")
+		}
+	})
+
+	t.Run("bad timezone with cost", func(t *testing.T) {
+		_, srv := newFakeHA("tok")
+		defer srv.Close()
+		h := newCostImporter(t, srv)
+		err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "Mars/Olympus_Monastery"})
+		if err == nil || !strings.Contains(err.Error(), "timezone") {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+func TestMonthToDateErrors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("bad timezone", func(t *testing.T) {
+		_, srv := newFakeHA("tok")
+		defer srv.Close()
+		h := newTestImporter(t, srv, "tok")
+		u := &Usage{Timezone: "Mars/Olympus_Monastery"}
+		if _, _, err := h.MonthToDate(ctx, u, time.Now()); err == nil || !strings.Contains(err.Error(), "timezone") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("connect error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		url := srv.URL
+		srv.Close()
+		h, err := newHAImporter(url, "tok", "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := h.MonthToDate(ctx, &Usage{Timezone: "UTC"}, time.Now()); err == nil || !strings.Contains(err.Error(), "connect to Home Assistant") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("hourlyChanges read error", func(t *testing.T) {
+		srv := rawWAServer(t, func(ctx context.Context, c *websocket.Conn) {
+			haAuthHandshake(ctx, c, "tok")
+			var msg map[string]any
+			wsjson.Read(ctx, c, &msg) // consume the statistics command, then close
+		})
+		h := newTestImporter(t, srv, "tok")
+		if _, _, err := h.MonthToDate(ctx, &Usage{Timezone: "UTC"}, time.Now()); err == nil || !strings.Contains(err.Error(), "read month-to-date") {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+func TestReadyPrefixEmpty(t *testing.T) {
+	if got := readyPrefix(nil); got != nil {
+		t.Errorf("readyPrefix(nil) = %v, want nil", got)
+	}
+	if got := readyPrefix([]Reading{}); len(got) != 0 {
+		t.Errorf("readyPrefix(empty) = %v, want empty", got)
+	}
+}
+
+func TestDeviceCostZeroAndMissingHours(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	t0 := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+	// The house uses 500 kWh each hour for 3 hours. The rack: 0 kWh in the first
+	// hour (a row is still recorded, adding nothing), 3 kWh in the second, and no
+	// reading at all in the third (that hour is skipped).
+	fake.set("sensor.rack_energy", t0, 0)
+	fake.set("sensor.rack_energy", t0.Add(time.Hour), 3)
+	u := &Usage{Readings: hours(t0, 500, 500, 500), Timezone: "America/Boise"}
+	if err := h.Import(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	cost := fake.stats["idaho_power:homelab_rack_cost"]
+	if len(cost) != 2 {
+		t.Fatalf("device cost rows = %v, want 2 (zero-kWh hour kept, missing hour skipped)", cost)
+	}
+	if got := cost[t0.UnixMilli()]; !near(got, 0) {
+		t.Errorf("zero-kWh hour cost = %v, want 0", got)
+	}
+	// Hour 2 starts with 500 kWh used: 300 kWh finish tier 1 (9.9332c) and 200
+	// are tier 2 (10.4305c), averaging 10.13212c. With the 2.35% rider and the
+	// 0.6336c per-kWh adjustments that is 11.00382482c, so 3 kWh cost $0.33011474.
+	if got, want := cost[t0.Add(time.Hour).UnixMilli()], 0.33011474; !near(got, want) {
+		t.Errorf("device cost total = %v, want %v", got, want)
+	}
+}
+
+func TestImportDeviceErrorJoins(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newCostImporter(t, srv)
+	// Two devices: one has a cost statistic registered with the wrong unit, so
+	// its import fails; the other is fine. The errors are joined.
+	devs, err := parseDeviceCosts("sensor.a_cost=dev_a,sensor.b_cost=dev_b", h.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.withDevices(devs); err != nil {
+		t.Fatal(err)
+	}
+	fake.units["idaho_power:dev_a_cost"] = "kWh" // wrong unit for a cost statistic
+	t0 := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+	// Devices without source statistics are skipped, so give both some.
+	fake.set("sensor.a_cost", t0, 1)
+	fake.set("sensor.b_cost", t0, 1)
+	err = h.Import(context.Background(), &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+	if err == nil || !strings.Contains(err.Error(), "dev_a") {
+		t.Errorf("err = %v, want the dev_a failure", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "dev_b") {
+		t.Errorf("err = %v, dev_b should not have failed", err)
+	}
+	if len(fake.stats["idaho_power:dev_a_cost"]) != 0 {
+		t.Errorf("dev_a imported despite the wrong unit: %v", fake.stats["idaho_power:dev_a_cost"])
+	}
+	// The failing device must not stop the other one from importing.
+	if len(fake.stats["idaho_power:dev_b_cost"]) == 0 {
+		t.Error("dev_b was not imported after dev_a failed")
+	}
+}
+
+// setupVMDevice registers one VM-backed device and points the importer at vmURL,
+// failing the test if either step is rejected.
+func setupVMDevice(t *testing.T, h *haImporter, vmURL string) {
+	t.Helper()
+	devs, err := parseVMDevices("rack=sum(rack_watts)", h.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.withDevices(devs); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.withVM(vmURL); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImportVMEnergyErrors(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+
+	t.Run("VM_URL not set", func(t *testing.T) {
+		_, srv := newFakeHA("tok")
+		defer srv.Close()
+		h := newCostImporter(t, srv)
+		devs, err := parseVMDevices("rack=sum(rack_watts)", h.source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.withDevices(devs); err != nil {
+			t.Fatal(err)
+		}
+		// No withVM: h.vm is nil.
+		err = h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+		if err == nil || !strings.Contains(err.Error(), "VM_URL is not set") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("wrong energy unit", func(t *testing.T) {
+		fake, srv := newFakeHA("tok")
+		defer srv.Close()
+		_, vmSrv := newFakeVM()
+		defer vmSrv.Close()
+		h := newCostImporter(t, srv)
+		setupVMDevice(t, h, vmSrv.URL)
+		fake.units["idaho_power:rack_energy"] = "Wh" // wrong unit for an energy statistic
+		err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+		if err == nil || !strings.Contains(err.Error(), "must be a kWh sum statistic") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("energy older than window", func(t *testing.T) {
+		fake, srv := newFakeHA("tok")
+		defer srv.Close()
+		_, vmSrv := newFakeVM()
+		defer vmSrv.Close()
+		h := newCostImporter(t, srv)
+		setupVMDevice(t, h, vmSrv.URL)
+		fake.set("idaho_power:rack_energy", t0.AddDate(-6, 0, 0), 5)
+		fake.units["idaho_power:rack_energy"] = "kWh"
+		err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+		if err == nil || !strings.Contains(err.Error(), "statistics older than the fetched window") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("VM query error", func(t *testing.T) {
+		_, srv := newFakeHA("tok")
+		defer srv.Close()
+		badVM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer badVM.Close()
+		h := newCostImporter(t, srv)
+		setupVMDevice(t, h, badVM.URL)
+		h.now = func() time.Time { return t0.Add(5 * time.Hour) }
+		err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+		if err == nil || !strings.Contains(err.Error(), "query VictoriaMetrics") {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+// TestCommitContextCanceled cancels the context while Import is blocked reading
+// the readback reply that confirms the newest hour. The fake never answers that
+// query, so the cancel can only land in the verify step (not the import call),
+// which must report it and stop instead of retrying.
+func TestCommitContextCanceled(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fake.noCommit = true // accept the import but never store it
+	fake.holdReadback = cancel
+	h.readbackWait = time.Hour // would hang the test if the loop ignored ctx
+	err := h.Import(ctx, &Usage{Readings: hours(time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC), 1)})
+	if err == nil || !strings.Contains(err.Error(), "verify import") {
+		t.Errorf("err = %v, want a verify import error", err)
+	}
+	if ctx.Err() == nil {
+		t.Error("context was never canceled")
+	}
+	if fake.imports != 1 {
+		t.Errorf("imports = %d, want 1", fake.imports)
 	}
 }

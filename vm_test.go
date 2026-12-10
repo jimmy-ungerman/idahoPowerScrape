@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -173,4 +174,129 @@ func TestParseVMDevicesAndConfig(t *testing.T) {
 func newDeviceImporterNoCost(t *testing.T) *haImporter {
 	t.Helper()
 	return &haImporter{statisticID: "idaho_power:grid_consumption", source: "idaho_power"}
+}
+
+func TestHourlyKWhErrorPaths(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+
+	t.Run("last before first is empty", func(t *testing.T) {
+		// Points at a dead port; no request should be made at all.
+		c, err := newVMClient("http://127.0.0.1:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.hourlyKWh(ctx, "x", t0.Add(time.Hour), t0)
+		if err != nil || len(got) != 0 {
+			t.Errorf("got %v, %v", got, err)
+		}
+	})
+
+	t.Run("redirect is not followed", func(t *testing.T) {
+		var targetHit bool
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { targetHit = true }))
+		defer target.Close()
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/api/v1/query_range", http.StatusFound)
+		}))
+		defer redirector.Close()
+		c, err := newVMClient(redirector.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.hourlyKWh(ctx, "x", t0, t0); err == nil {
+			t.Error("expected an error for the 302 response")
+		}
+		if targetHit {
+			t.Error("followed the redirect")
+		}
+	})
+
+	t.Run("non-200 status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		c, _ := newVMClient(srv.URL)
+		if _, err := c.hourlyKWh(ctx, "x", t0, t0); err == nil || !strings.Contains(err.Error(), "status 500") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("decode error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "not json")
+		}))
+		defer srv.Close()
+		c, _ := newVMClient(srv.URL)
+		if _, err := c.hourlyKWh(ctx, "x", t0, t0); err == nil || !strings.Contains(err.Error(), "decode VictoriaMetrics response") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("query rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"status":"error","error":"bad query"}`)
+		}))
+		defer srv.Close()
+		c, _ := newVMClient(srv.URL)
+		if _, err := c.hourlyKWh(ctx, "x", t0, t0); err == nil || !strings.Contains(err.Error(), "rejected the query") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("empty result", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"status":"success","data":{"result":[]}}`)
+		}))
+		defer srv.Close()
+		c, _ := newVMClient(srv.URL)
+		got, err := c.hourlyKWh(ctx, "x", t0, t0)
+		if err != nil || len(got) != 0 {
+			t.Errorf("got %v, %v", got, err)
+		}
+	})
+
+	t.Run("NaN and negative samples are skipped", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Timestamps are arbitrary; the client maps (ts-3600)*1000 to the hour.
+			fmt.Fprint(w, `{"status":"success","data":{"result":[{"values":[
+				[1000000000,"NaN"],[1000003600,"-1"],[1000007200,"2.5"]]}]}}`)
+		}))
+		defer srv.Close()
+		c, _ := newVMClient(srv.URL)
+		got, err := c.hourlyKWh(ctx, "x", t0, t0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("got %v, want only the 2.5 sample", got)
+		}
+		if v, ok := got[(1000007200-3600)*1000]; !ok || v != 2.5 {
+			t.Errorf("got %v", got)
+		}
+	})
+
+	t.Run("malformed sample", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"status":"success","data":{"result":[{"values":[["abc","1"]]}]}}`)
+		}))
+		defer srv.Close()
+		c, _ := newVMClient(srv.URL)
+		if _, err := c.hourlyKWh(ctx, "x", t0, t0); err == nil || !strings.Contains(err.Error(), "unexpected VictoriaMetrics sample format") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("truncated response is a read error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			w.Write([]byte("short"))
+		}))
+		defer srv.Close()
+		c, _ := newVMClient(srv.URL)
+		if _, err := c.hourlyKWh(ctx, "x", t0, t0); err == nil || !strings.Contains(err.Error(), "read VictoriaMetrics response") {
+			t.Errorf("err = %v", err)
+		}
+	})
 }
