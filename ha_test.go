@@ -190,7 +190,7 @@ func TestImportFirstThenIncremental(t *testing.T) {
 	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
 
 	// First import starts the running total at the first reading.
-	if err := h.Import(ctx, &Usage{Readings: hours(t0, 1, 2, 3)}); err != nil {
+	if _, err := h.Import(ctx, &Usage{Readings: hours(t0, 1, 2, 3)}); err != nil {
 		t.Fatal(err)
 	}
 	got := fake.stats[defaultStatisticID]
@@ -205,7 +205,7 @@ func TestImportFirstThenIncremental(t *testing.T) {
 
 	// Next window overlaps the first and adds two hours: only those are
 	// imported, continuing from the stored total (6) rather than restarting.
-	if err := h.Import(ctx, &Usage{Readings: hours(t0.Add(time.Hour), 2, 3, 4, 5)}); err != nil {
+	if _, err := h.Import(ctx, &Usage{Readings: hours(t0.Add(time.Hour), 2, 3, 4, 5)}); err != nil {
 		t.Fatal(err)
 	}
 	got = fake.stats[defaultStatisticID]
@@ -222,7 +222,7 @@ func TestImportFirstThenIncremental(t *testing.T) {
 
 	// Same data again: nothing to import.
 	n := fake.imports
-	if err := h.Import(ctx, &Usage{Readings: hours(t0.Add(time.Hour), 2, 3, 4, 5)}); err != nil {
+	if _, err := h.Import(ctx, &Usage{Readings: hours(t0.Add(time.Hour), 2, 3, 4, 5)}); err != nil {
 		t.Fatal(err)
 	}
 	if fake.imports != n {
@@ -239,7 +239,7 @@ func TestImportRefusesToRestartOverOldStatistics(t *testing.T) {
 	// HA already has a statistic from 30 days before the window.
 	fake.set(defaultStatisticID, t0.AddDate(0, 0, -30), 500)
 
-	err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1, 2)})
+	_, err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1, 2)})
 	if err == nil || !strings.Contains(err.Error(), "LOOKBACK_DAYS") {
 		t.Fatalf("err = %v, want gap error mentioning LOOKBACK_DAYS", err)
 	}
@@ -257,7 +257,7 @@ func TestImportSmallGapContinues(t *testing.T) {
 	// Last stored hour is 10 hours before the window: inside the slack, so the
 	// total continues (the missing hours stay missing).
 	fake.set(defaultStatisticID, t0.Add(-10*time.Hour), 100)
-	if err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1, 2)}); err != nil {
+	if _, err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1, 2)}); err != nil {
 		t.Fatal(err)
 	}
 	if got := fake.stats[defaultStatisticID][t0.Add(time.Hour).UnixMilli()]; got != 103 {
@@ -269,7 +269,7 @@ func TestImportBadToken(t *testing.T) {
 	_, srv := newFakeHA("right")
 	defer srv.Close()
 	h := newTestImporter(t, srv, "wrong")
-	err := h.Import(context.Background(), &Usage{Readings: hours(time.Now().UTC().Truncate(time.Hour), 1)})
+	_, err := h.Import(context.Background(), &Usage{Readings: hours(time.Now().UTC().Truncate(time.Hour), 1)})
 	if err == nil || !strings.Contains(err.Error(), "rejected HA_TOKEN") {
 		t.Fatalf("err = %v", err)
 	}
@@ -321,7 +321,7 @@ func TestConnectDoesNotFollowRedirects(t *testing.T) {
 	}))
 	defer redirector.Close()
 	h := newTestImporter(t, redirector, "tok")
-	if err := h.Import(context.Background(), &Usage{Readings: hours(time.Now().UTC().Truncate(time.Hour), 1)}); err == nil {
+	if _, err := h.Import(context.Background(), &Usage{Readings: hours(time.Now().UTC().Truncate(time.Hour), 1)}); err == nil {
 		t.Fatal("expected the redirected connect to fail")
 	}
 	if hit {
@@ -338,7 +338,7 @@ func TestImportNormalizesReadings(t *testing.T) {
 	// Shuffled, with one hour repeated: counted once, in order.
 	rs := hours(t0, 1, 2, 3)
 	shuffled := []Reading{rs[2], rs[0], rs[1], rs[1]}
-	if err := h.Import(context.Background(), &Usage{Readings: shuffled}); err != nil {
+	if _, err := h.Import(context.Background(), &Usage{Readings: shuffled}); err != nil {
 		t.Fatal(err)
 	}
 	got := fake.stats[defaultStatisticID]
@@ -351,7 +351,7 @@ func TestImportNormalizesReadings(t *testing.T) {
 
 	// The same hour with a different value is refused.
 	bad := []Reading{{Start: t0.Add(5 * time.Hour), KWh: 1}, {Start: t0.Add(5 * time.Hour), KWh: 2}}
-	if err := h.Import(context.Background(), &Usage{Readings: bad}); err == nil {
+	if _, err := h.Import(context.Background(), &Usage{Readings: bad}); err == nil {
 		t.Error("conflicting duplicate should fail")
 	}
 }
@@ -364,14 +364,14 @@ func TestImportWaitsForLateMiddleHour(t *testing.T) {
 	rs := hours(t0, 1, 2, 3)
 
 	// First poll: the middle hour is still null, so only the hour before it goes in.
-	if err := h.Import(context.Background(), &Usage{Readings: []Reading{rs[0], rs[2]}}); err != nil {
+	if _, err := h.Import(context.Background(), &Usage{Readings: []Reading{rs[0], rs[2]}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := fake.stats[defaultStatisticID]; len(got) != 1 {
 		t.Fatalf("after first poll: %v", got)
 	}
 	// Second poll: the hour arrives and all three count exactly once.
-	if err := h.Import(context.Background(), &Usage{Readings: rs}); err != nil {
+	if _, err := h.Import(context.Background(), &Usage{Readings: rs}); err != nil {
 		t.Fatal(err)
 	}
 	got := fake.stats[defaultStatisticID]
@@ -387,7 +387,7 @@ func TestImportRefusesWrongUnit(t *testing.T) {
 	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
 	fake.set(defaultStatisticID, t0.Add(-time.Hour), 5000)
 	fake.units[defaultStatisticID] = "Wh"
-	err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1)})
+	_, err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1)})
 	if err == nil || !strings.Contains(err.Error(), "Wh") || fake.imports != 0 {
 		t.Fatalf("err = %v, imports = %d", err, fake.imports)
 	}
@@ -400,7 +400,7 @@ func TestImportRefusesRegisteredButOldStatistic(t *testing.T) {
 	t0 := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
 	// A row from over five years ago.
 	fake.set(defaultStatisticID, t0.AddDate(-6, 0, 0), 500)
-	err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1)})
+	_, err := h.Import(context.Background(), &Usage{Readings: hours(t0, 1)})
 	if err == nil || !strings.Contains(err.Error(), "HA_STATISTIC_ID") || fake.imports != 0 {
 		t.Fatalf("err = %v, imports = %d", err, fake.imports)
 	}
@@ -411,7 +411,7 @@ func TestImportFailsWhenNotCommitted(t *testing.T) {
 	defer srv.Close()
 	h := newTestImporter(t, srv, "tok")
 	fake.noCommit = true
-	err := h.Import(context.Background(), &Usage{Readings: hours(time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC), 1)})
+	_, err := h.Import(context.Background(), &Usage{Readings: hours(time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC), 1)})
 	if err == nil || !strings.Contains(err.Error(), "did not show up") {
 		t.Fatalf("err = %v", err)
 	}
@@ -497,6 +497,10 @@ func TestCyclePublishesMonthToDate(t *testing.T) {
 	json.NewDecoder(rec.Body).Decode(&body)
 	if body["month_to_date_kwh"] != 5.0 || body["month_to_date_month"] != monthStart.Format("2006-01") {
 		t.Errorf("month-to-date in /usage = %v for %v", body["month_to_date_kwh"], body["month_to_date_month"])
+	}
+	// A first import backfills nothing, but the field is still reported.
+	if v, ok := body["ha_backfilled_hours"]; !ok || v != 0.0 {
+		t.Errorf("ha_backfilled_hours in /usage = %v (present=%v), want 0", v, ok)
 	}
 }
 
@@ -685,7 +689,7 @@ func TestImportConsumptionCallErrors(t *testing.T) {
 			wsjson.Read(ctx, c, &msg) // consume the metadata command, then close
 		})
 		h := newTestImporter(t, srv, "tok")
-		err := h.Import(ctx, &Usage{Readings: hours(t0, 1)})
+		_, err := h.Import(ctx, &Usage{Readings: hours(t0, 1)})
 		if err == nil || !strings.Contains(err.Error(), "read statistic metadata") {
 			t.Errorf("err = %v", err)
 		}
@@ -703,7 +707,7 @@ func TestImportConsumptionCallErrors(t *testing.T) {
 			wsjson.Read(ctx, c, &msg2) // consume the lastStat command, then close
 		})
 		h := newTestImporter(t, srv, "tok")
-		err := h.Import(ctx, &Usage{Readings: hours(t0, 1)})
+		_, err := h.Import(ctx, &Usage{Readings: hours(t0, 1)})
 		if err == nil || !strings.Contains(err.Error(), "read existing statistics") {
 			t.Errorf("err = %v", err)
 		}
@@ -719,7 +723,7 @@ func TestCostBaseErrors(t *testing.T) {
 		defer srv.Close()
 		h := newCostImporter(t, srv)
 		fake.units["idaho_power:grid_cost"] = "kWh" // the cost statistic must be USD
-		err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "America/Denver"})
+		_, err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "America/Denver"})
 		if err == nil || !strings.Contains(err.Error(), "must be a USD sum statistic") {
 			t.Errorf("err = %v", err)
 		}
@@ -731,7 +735,7 @@ func TestCostBaseErrors(t *testing.T) {
 		h := newCostImporter(t, srv)
 		fake.set("idaho_power:grid_cost", t0.AddDate(-6, 0, 0), 500)
 		fake.units["idaho_power:grid_cost"] = "USD"
-		err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "America/Denver"})
+		_, err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "America/Denver"})
 		if err == nil || !strings.Contains(err.Error(), "statistics older than the fetched window") {
 			t.Errorf("err = %v", err)
 		}
@@ -792,7 +796,7 @@ func TestImportEdgeCases(t *testing.T) {
 		fake, srv := newFakeHA("tok")
 		defer srv.Close()
 		h := newTestImporter(t, srv, "tok")
-		if err := h.Import(ctx, &Usage{}); err != nil {
+		if _, err := h.Import(ctx, &Usage{}); err != nil {
 			t.Errorf("empty usage: %v", err)
 		}
 		if fake.imports != 0 {
@@ -804,7 +808,7 @@ func TestImportEdgeCases(t *testing.T) {
 		_, srv := newFakeHA("tok")
 		defer srv.Close()
 		h := newCostImporter(t, srv)
-		err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "Mars/Olympus_Monastery"})
+		_, err := h.Import(ctx, &Usage{Readings: hours(t0, 1), Timezone: "Mars/Olympus_Monastery"})
 		if err == nil || !strings.Contains(err.Error(), "timezone") {
 			t.Errorf("err = %v", err)
 		}
@@ -870,7 +874,7 @@ func TestDeviceCostZeroAndMissingHours(t *testing.T) {
 	fake.set("sensor.rack_energy", t0, 0)
 	fake.set("sensor.rack_energy", t0.Add(time.Hour), 3)
 	u := &Usage{Readings: hours(t0, 500, 500, 500), Timezone: "America/Boise"}
-	if err := h.Import(context.Background(), u); err != nil {
+	if _, err := h.Import(context.Background(), u); err != nil {
 		t.Fatal(err)
 	}
 	cost := fake.stats["idaho_power:homelab_rack_cost"]
@@ -906,7 +910,7 @@ func TestImportDeviceErrorJoins(t *testing.T) {
 	// Devices without source statistics are skipped, so give both some.
 	fake.set("sensor.a_cost", t0, 1)
 	fake.set("sensor.b_cost", t0, 1)
-	err = h.Import(context.Background(), &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+	_, err = h.Import(context.Background(), &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
 	if err == nil || !strings.Contains(err.Error(), "dev_a") {
 		t.Errorf("err = %v, want the dev_a failure", err)
 	}
@@ -954,7 +958,7 @@ func TestImportVMEnergyErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		// No withVM: h.vm is nil.
-		err = h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+		_, err = h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
 		if err == nil || !strings.Contains(err.Error(), "VM_URL is not set") {
 			t.Errorf("err = %v", err)
 		}
@@ -968,7 +972,7 @@ func TestImportVMEnergyErrors(t *testing.T) {
 		h := newCostImporter(t, srv)
 		setupVMDevice(t, h, vmSrv.URL)
 		fake.units["idaho_power:rack_energy"] = "Wh" // wrong unit for an energy statistic
-		err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+		_, err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
 		if err == nil || !strings.Contains(err.Error(), "must be a kWh sum statistic") {
 			t.Errorf("err = %v", err)
 		}
@@ -983,7 +987,7 @@ func TestImportVMEnergyErrors(t *testing.T) {
 		setupVMDevice(t, h, vmSrv.URL)
 		fake.set("idaho_power:rack_energy", t0.AddDate(-6, 0, 0), 5)
 		fake.units["idaho_power:rack_energy"] = "kWh"
-		err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+		_, err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
 		if err == nil || !strings.Contains(err.Error(), "statistics older than the fetched window") {
 			t.Errorf("err = %v", err)
 		}
@@ -999,7 +1003,7 @@ func TestImportVMEnergyErrors(t *testing.T) {
 		h := newCostImporter(t, srv)
 		setupVMDevice(t, h, badVM.URL)
 		h.now = func() time.Time { return t0.Add(5 * time.Hour) }
-		err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
+		_, err := h.Import(ctx, &Usage{Readings: hours(t0, 500), Timezone: "America/Boise"})
 		if err == nil || !strings.Contains(err.Error(), "query VictoriaMetrics") {
 			t.Errorf("err = %v", err)
 		}
@@ -1019,7 +1023,7 @@ func TestCommitContextCanceled(t *testing.T) {
 	fake.noCommit = true // accept the import but never store it
 	fake.holdReadback = cancel
 	h.readbackWait = time.Hour // would hang the test if the loop ignored ctx
-	err := h.Import(ctx, &Usage{Readings: hours(time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC), 1)})
+	_, err := h.Import(ctx, &Usage{Readings: hours(time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC), 1)})
 	if err == nil || !strings.Contains(err.Error(), "verify import") {
 		t.Errorf("err = %v, want a verify import error", err)
 	}
@@ -1028,5 +1032,332 @@ func TestCommitContextCanceled(t *testing.T) {
 	}
 	if fake.imports != 1 {
 		t.Errorf("imports = %d, want 1", fake.imports)
+	}
+}
+
+// ms is the epoch-millisecond key a statistic row is stored under.
+func ms(t time.Time) int64 { return t.UnixMilli() }
+
+func TestSumAtOrBefore(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		sums map[int64]float64
+		t    time.Time
+		want float64
+	}{
+		{"newest row at or before t", map[int64]float64{ms(t0): 1, ms(t0.Add(time.Hour)): 3, ms(t0.Add(2 * time.Hour)): 6}, t0.Add(time.Hour), 3},
+		{"t between rows uses the earlier row", map[int64]float64{ms(t0): 1, ms(t0.Add(2 * time.Hour)): 6}, t0.Add(time.Hour), 1},
+		{"no row at or before t", map[int64]float64{ms(t0.Add(2 * time.Hour)): 6}, t0, 0},
+		{"empty", map[int64]float64{}, t0, 0},
+	}
+	for _, c := range cases {
+		if got := sumAtOrBefore(c.sums, c.t); got != c.want {
+			t.Errorf("%s: sumAtOrBefore = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestBuildStats(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	rs := hours(t0, 1, 2, 3) // t0, t0+1h, t0+2h
+	cases := []struct {
+		name      string
+		readings  []Reading
+		lastStart time.Time
+		baseSum   float64
+		want      [][2]any // {start, sum}
+	}{
+		{
+			"appends hours after lastStart, continuing the total",
+			rs, t0, 10,
+			[][2]any{{t0.Add(time.Hour).Format(time.RFC3339), 12.0}, {t0.Add(2 * time.Hour).Format(time.RFC3339), 15.0}},
+		},
+		{
+			"skips hours at or before lastStart",
+			rs, t0.Add(2 * time.Hour), 20,
+			[][2]any{},
+		},
+	}
+	for _, c := range cases {
+		got := buildStats(c.readings, c.lastStart, c.baseSum)
+		if len(got) != len(c.want) {
+			t.Errorf("%s: got %d rows %v, want %d", c.name, len(got), got, len(c.want))
+			continue
+		}
+		for i, w := range c.want {
+			if got[i].Start != w[0].(string) || got[i].Sum != w[1].(float64) {
+				t.Errorf("%s: row %d = %v, want %v", c.name, i, got[i], w)
+			}
+		}
+	}
+}
+
+func TestBackfillStats(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	t1, t2, t3 := t0.Add(time.Hour), t0.Add(2*time.Hour), t0.Add(3*time.Hour)
+	cases := []struct {
+		name         string
+		anchor       float64
+		firstMissing time.Time
+		end          time.Time
+		sums         map[int64]float64 // stored running totals
+		inserted     map[int64]float64 // kWh of hours being added
+		want         [][2]any          // {start, sum}
+	}{
+		{
+			"contiguous backfill shifts the stored rows after it",
+			3, t2, t3,
+			map[int64]float64{ms(t0): 1, ms(t1): 3, ms(t3): 10},
+			map[int64]float64{ms(t2): 4},
+			[][2]any{{t2.Format(time.RFC3339), 7.0}, {t3.Format(time.RFC3339), 14.0}},
+		},
+		{
+			"backfill of the first hour of the window",
+			0, t0, t2,
+			map[int64]float64{ms(t1): 5, ms(t2): 9},
+			map[int64]float64{ms(t0): 2},
+			[][2]any{{t0.Format(time.RFC3339), 2.0}, {t1.Format(time.RFC3339), 7.0}, {t2.Format(time.RFC3339), 11.0}},
+		},
+		{
+			"several non-contiguous missing hours",
+			0, t0, t3,
+			map[int64]float64{ms(t1): 5, ms(t3): 12},
+			map[int64]float64{ms(t0): 2, ms(t2): 3},
+			[][2]any{{t0.Format(time.RFC3339), 2.0}, {t1.Format(time.RFC3339), 7.0}, {t2.Format(time.RFC3339), 10.0}, {t3.Format(time.RFC3339), 17.0}},
+		},
+		{
+			"backfilled hour with zero kWh adds a row but shifts nothing",
+			0, t0, t2,
+			map[int64]float64{ms(t1): 5, ms(t2): 9},
+			map[int64]float64{ms(t0): 0},
+			[][2]any{{t0.Format(time.RFC3339), 0.0}, {t1.Format(time.RFC3339), 5.0}, {t2.Format(time.RFC3339), 9.0}},
+		},
+		{
+			"hours in neither map are skipped and the total jumps over them",
+			0, t0, t3,
+			map[int64]float64{ms(t3): 12},
+			map[int64]float64{ms(t0): 2},
+			[][2]any{{t0.Format(time.RFC3339), 2.0}, {t3.Format(time.RFC3339), 14.0}},
+		},
+		{
+			"backfill before the last stored row plus new hours after it",
+			1, t1, t3,
+			map[int64]float64{ms(t0): 1, ms(t2): 6},
+			map[int64]float64{ms(t1): 2, ms(t3): 5},
+			[][2]any{{t1.Format(time.RFC3339), 3.0}, {t2.Format(time.RFC3339), 8.0}, {t3.Format(time.RFC3339), 13.0}},
+		},
+	}
+	for _, c := range cases {
+		got := backfillStats(c.anchor, c.firstMissing, c.end, c.sums, c.inserted)
+		if len(got) != len(c.want) {
+			t.Errorf("%s: got %d rows %v, want %d", c.name, len(got), got, len(c.want))
+			continue
+		}
+		for i, w := range c.want {
+			if got[i].Start != w[0].(string) || got[i].Sum != w[1].(float64) {
+				t.Errorf("%s: row %d = %v, want %v", c.name, i, got[i], w)
+			}
+		}
+	}
+}
+
+// TestImportBackfillsLateHour is the regression scenario: Dec 11 and Dec 13 are
+// already in Home Assistant with Dec 12 unpublished, so the stored total jumps
+// over the gap. When Idaho Power fills in Dec 12, the late hours must be
+// imported and the stored Dec 13 rows shifted, leaving a continuous running
+// total. A repeat run must change nothing.
+func TestImportBackfillsLateHour(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	d12, d13 := t0.Add(24*time.Hour), t0.Add(48*time.Hour)
+
+	// Home Assistant already has Dec 11 and Dec 13, 1 kWh each hour. Dec 12 was
+	// never published, so the total continued from Dec 11 (ending at 24) straight
+	// on to Dec 13 (25..48).
+	var readings []Reading
+	var sum float64
+	for i := 0; i < 24; i++ {
+		sum++
+		fake.set(defaultStatisticID, t0.Add(time.Duration(i)*time.Hour), sum)
+	}
+	for i := 0; i < 24; i++ {
+		sum++
+		fake.set(defaultStatisticID, d13.Add(time.Duration(i)*time.Hour), sum)
+	}
+	// The window now includes Dec 12 (1 kWh each), so all three days are
+	// contiguous and readyPrefix holds nothing back.
+	readings = append(readings, hours(t0, ones(24)...)...)
+	readings = append(readings, hours(d12, ones(24)...)...)
+	readings = append(readings, hours(d13, ones(24)...)...)
+
+	n, err := h.Import(ctx, &Usage{Readings: readings})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 24 {
+		t.Errorf("backfilled = %d, want 24", n)
+	}
+
+	// The running total is now the cumulative kWh of all 72 hours in order:
+	// 1..72. Dec 11 is untouched, Dec 12 is inserted (25..48), Dec 13 is shifted
+	// by +24 (49..72).
+	got := fake.stats[defaultStatisticID]
+	if len(got) != 72 {
+		t.Fatalf("stored rows = %d, want 72", len(got))
+	}
+	for i := 0; i < 72; i++ {
+		start := t0.Add(time.Duration(i) * time.Hour)
+		if v, ok := got[start.UnixMilli()]; !ok || v != float64(i+1) {
+			t.Fatalf("sum at %s = %v (present=%v), want %d", start.Format(time.RFC3339), v, ok, i+1)
+		}
+	}
+
+	// A repeat run finds nothing missing and changes nothing.
+	before := len(fake.starts)
+	n, err = h.Import(ctx, &Usage{Readings: readings})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("repeat backfilled = %d, want 0", n)
+	}
+	if len(fake.starts) != before {
+		t.Errorf("repeat run made %d extra import calls", len(fake.starts)-before)
+	}
+	for i := 0; i < 72; i++ {
+		start := t0.Add(time.Duration(i) * time.Hour)
+		if v := fake.stats[defaultStatisticID][start.UnixMilli()]; v != float64(i+1) {
+			t.Fatalf("repeat run changed sum at %s to %v, want %d", start.Format(time.RFC3339), v, i+1)
+		}
+	}
+}
+
+// ones returns n 1.0 values.
+func ones(n int) []float64 {
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = 1
+	}
+	return out
+}
+
+// TestImportCostBackfillRepricesTier proves a consumption backfill re-prices
+// the cost statistic. Dec 11 10:00 uses 700 kWh and 12:00 uses 100 kWh, but
+// 11:00 (200 kWh) was unpublished, so the month jumped from 700 to 800 kWh and
+// 12:00 was priced in tier 1. When 11:00 arrives, the month-to-date at 12:00
+// becomes 900 kWh, so 12:00 is re-priced in tier 2 and its row rewritten.
+//
+// Non-summer tier rates: 9.9332c (tier 1, to 800 kWh), 10.4305c (tier 2).
+// Every kWh also carries 0.6336c of adjustments, and the tiered charge gets the
+// 2.35% rider: cost = (tieredCents*1.0235 + kwh*0.6336)/100.
+//
+//	c0 = energyCost(0, 700)    = (700*9.9332*1.0235 + 700*0.6336)/100    = 75.6016114
+//	c1 = energyCost(700, 200)  = (100*9.9332 + 100*10.4305)*1.0235/100 + 200*0.6336/100
+//	                          = (2036.37*1.0235 + 126.72)/100           = 22.10944695
+//	c2 = energyCost(900, 100)  = (100*10.4305*1.0235 + 100*0.6336)/100  = 11.30921675
+//	seeded 12:00 (tier 1)      = c0 + energyCost(700, 100) = 75.6016114 + 10.8002302 = 86.4018416
+//	after backfill: 11:00 = c0+c1 = 97.71105835, 12:00 = c0+c1+c2 = 109.0202751
+func TestImportCostBackfillRepricesTier(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newCostImporter(t, srv)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	const costID = "idaho_power:grid_cost"
+
+	// Home Assistant already has 10:00 (700 kWh) and 12:00 (100 kWh); 11:00 was
+	// never published, so the consumption total jumped 700 -> 800 and the cost
+	// total continued from the tier-1 price of 12:00.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t2, 800)
+	fake.set(costID, t0, 75.6016114)
+	fake.set(costID, t2, 86.4018416)
+	fake.units[costID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("backfilled = %d, want 1", n)
+	}
+
+	// Consumption: 11:00 inserted, 12:00 shifted by +200.
+	cons := fake.stats[defaultStatisticID]
+	if cons[t0.UnixMilli()] != 700 || cons[t1.UnixMilli()] != 900 || cons[t2.UnixMilli()] != 1000 {
+		t.Errorf("consumption = %v, want 700/900/1000", cons)
+	}
+	// Cost: 11:00 priced and inserted, 12:00 re-priced in tier 2 and shifted.
+	cost := fake.stats[costID]
+	if !near(cost[t0.UnixMilli()], 75.6016114) {
+		t.Errorf("10:00 cost = %v, want 75.6016114 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 97.71105835) {
+		t.Errorf("11:00 cost = %v, want 97.71105835 (c0+c1)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 109.0202751) {
+		t.Errorf("12:00 cost = %v, want 109.0202751 (c0+c1+c2, tier 2)", cost[t2.UnixMilli()])
+	}
+}
+
+// TestImportDeviceCostBackfillReprices proves a consumption backfill re-prices
+// a device's cost statistic too. The rack draws 1 kWh each hour; the house's
+// blended rate for an hour is that hour's tiered cost per kWh, so when the
+// backfilled 11:00 moves 12:00 into tier 2, the rack's 12:00 cost rises and its
+// stored row is rewritten.
+//
+// Rates (house cost per kWh, from the tier math above):
+//
+//	rate(10:00) = c0/700 = 75.6016114/700               = 0.108002302
+//	rate(11:00) = c1/200 = 22.10944695/200             = 0.11054723475
+//	rate(12:00) = c2/100 = 11.30921675/100             = 0.1130921675
+//
+// Seeded (11:00 missing) the rack's 12:00 was priced at the tier-1 rate, the
+// same as 10:00: 0.108002302 + 0.108002302 = 0.216004604. After the backfill:
+// 11:00 = 0.21854953675, 12:00 = 0.33164170425.
+func TestImportDeviceCostBackfillReprices(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	const deviceCostID = "idaho_power:homelab_rack_cost"
+
+	// The house and the rack's cost statistics already have 10:00 and 12:00;
+	// 11:00 was unpublished. The rack's own energy (1 kWh each hour) is metered
+	// independently and already has all three hours.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t2, 800)
+	fake.set("idaho_power:grid_cost", t0, 75.6016114)
+	fake.set("idaho_power:grid_cost", t2, 86.4018416)
+	fake.units["idaho_power:grid_cost"] = "USD"
+	fake.set(deviceCostID, t0, 0.108002302)
+	fake.set(deviceCostID, t2, 0.216004604)
+	fake.units[deviceCostID] = "USD"
+	fake.set("sensor.rack_energy", t0, 1)
+	fake.set("sensor.rack_energy", t1, 2)
+	fake.set("sensor.rack_energy", t2, 3)
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	if _, err := h.Import(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+
+	cost := fake.stats[deviceCostID]
+	if !near(cost[t0.UnixMilli()], 0.108002302) {
+		t.Errorf("10:00 device cost = %v, want 0.108002302 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 0.21854953675) {
+		t.Errorf("11:00 device cost = %v, want 0.21854953675", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 0.33164170425) {
+		t.Errorf("12:00 device cost = %v, want 0.33164170425 (tier-2 rate)", cost[t2.UnixMilli()])
 	}
 }

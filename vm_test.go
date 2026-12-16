@@ -76,7 +76,7 @@ func TestVMDeviceImportsEnergyAndPricesPublishedHours(t *testing.T) {
 	}
 
 	u := &Usage{Readings: hours(t0, 500, 500, 500), Timezone: "America/Boise"}
-	if err := h.Import(context.Background(), u); err != nil {
+	if _, err := h.Import(context.Background(), u); err != nil {
 		t.Fatal(err)
 	}
 
@@ -99,7 +99,7 @@ func TestVMDeviceImportsEnergyAndPricesPublishedHours(t *testing.T) {
 
 	// Two more hours get published: they are priced, and energy isn't duplicated.
 	u.Readings = hours(t0, 500, 500, 500, 500, 500)
-	if err := h.Import(context.Background(), u); err != nil {
+	if _, err := h.Import(context.Background(), u); err != nil {
 		t.Fatal(err)
 	}
 	cost = fake.stats["idaho_power:homelab_rack_cost"]
@@ -111,6 +111,51 @@ func TestVMDeviceImportsEnergyAndPricesPublishedHours(t *testing.T) {
 	}
 	if len(fake.stats["idaho_power:homelab_rack_energy"]) != 5 {
 		t.Errorf("energy rows = %d, want 5", len(fake.stats["idaho_power:homelab_rack_energy"]))
+	}
+}
+
+// TestImportVMEnergyBackfillsLateHour proves a device's energy statistic picks
+// up a VictoriaMetrics hour that was missing when the statistic last ran (a
+// scrape outage, say) and has since appeared. The late hour is inserted and the
+// stored rows after it are shifted, so the running total stays continuous.
+func TestImportVMEnergyBackfillsLateHour(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	vm, vmSrv := newFakeVM()
+	defer vmSrv.Close()
+	h := newCostImporter(t, srv)
+	setupVMDevice(t, h, vmSrv.URL)
+	d := h.devices[0]
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+
+	// The energy statistic has 00:00 and 02:00; 01:00 was missing from
+	// VictoriaMetrics on the last run, so the total jumped 1 -> 2. VictoriaMetrics
+	// now has all three hours.
+	fake.set(d.energyID, t0, 1)
+	fake.set(d.energyID, t2, 2)
+	vm.kwh[t0.Unix()] = 1
+	vm.kwh[t1.Unix()] = 1
+	vm.kwh[t2.Unix()] = 1
+	h.now = func() time.Time { return t0.Add(3 * time.Hour) } // last complete hour is 02:00
+
+	hc, err := h.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	if _, err := h.importVMEnergy(ctx, hc, d, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 01:00 is backfilled and 02:00 shifted by +1: the total is 1, 2, 3.
+	energy := fake.stats[d.energyID]
+	if len(energy) != 3 {
+		t.Fatalf("energy rows = %d, want 3: %v", len(energy), energy)
+	}
+	if energy[t0.UnixMilli()] != 1 || energy[t1.UnixMilli()] != 2 || energy[t2.UnixMilli()] != 3 {
+		t.Errorf("energy = %v, want 1/2/3", energy)
 	}
 }
 

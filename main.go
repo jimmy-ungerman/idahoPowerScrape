@@ -41,6 +41,10 @@ var cache struct {
 	// importedAt is when the last import succeeded.
 	importedAt time.Time
 
+	// backfilledHours is how many hours the last successful import backfilled:
+	// hours the utility published late that Home Assistant had no row for.
+	backfilledHours int
+
 	// mtdKWh is the kWh stored in Home Assistant for mtdMonth ("2006-01") as of
 	// mtdAt. Unset until the first successful import.
 	mtdKWh   float64
@@ -131,7 +135,7 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 
 	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	err := importer.Import(ictx, u)
+	backfilled, err := importer.Import(ictx, u)
 	var mtd float64
 	var mtdMonth string
 	if err == nil {
@@ -148,6 +152,7 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 	cache.importErr = ""
 	cache.importedAt = time.Now().UTC()
 	cache.mtdKWh, cache.mtdMonth, cache.mtdAt = mtd, mtdMonth, cache.importedAt
+	cache.backfilledHours = backfilled
 	return true
 }
 
@@ -226,6 +231,9 @@ func usageHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !cache.importedAt.IsZero() {
 		body["ha_imported_at"] = cache.importedAt
+		// Hours the last successful import backfilled: published late by the
+		// utility, with no Home Assistant row until now.
+		body["ha_backfilled_hours"] = cache.backfilledHours
 	}
 	if cache.mtdMonth != "" {
 		// Where the month's tier stands, as stored in Home Assistant. Consumers

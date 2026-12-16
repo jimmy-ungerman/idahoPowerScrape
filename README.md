@@ -38,12 +38,12 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 - `GET /usage` — `readings` (hourly kWh, UTC start times), `daily` totals, `total_kwh` for the
   window, `month_to_date_kwh` and `month_to_date_month` (the kWh Home Assistant stores for the
   current calendar month, so something else can tell which tier the month is in; ignore it when the
-  month is not the current one), `data_through`, `timezone`, `updated_at`, `stale`, and `ha_imported_at` / `ha_import_error`
+  month is not the current one), `data_through`, `timezone`, `updated_at`, `stale`, and `ha_imported_at` / `ha_import_error` / `ha_backfilled_hours`
   when the Home Assistant import is enabled. Requires `Authorization: Bearer <API_TOKEN>`.
 - `GET /health` — liveness; unauthenticated.
 - `GET /metrics` — Prometheus gauges: `idahopowerscrape_scrape_ok`, `idahopowerscrape_import_ok`, and
   `..._last_scrape_success_timestamp_seconds`, `..._last_import_success_timestamp_seconds`,
-  `..._data_through_timestamp_seconds`, and `idahopowerscrape_month_to_date_kwh{month}`. Unauthenticated: only flags, timestamps and the month total, no readings or error text. Alert on these.
+  `..._data_through_timestamp_seconds`, `..._backfilled_hours`, and `idahopowerscrape_month_to_date_kwh{month}`. Unauthenticated: only flags, timestamps and the month total, no readings or error text. Alert on these.
 - `GET /health/scrape` — fails if the last scrape or Home Assistant import errored, or the data is older than 6h15m. Requires the bearer token.
 
 The portal is polled every 6 hours; failed scrapes are retried after 1, 5 and 15 minutes.
@@ -74,7 +74,8 @@ is recorded when it happened, not when it was scraped, which is what the energy 
 How it behaves:
 
 - **No local state.** The statistic's running total (`sum`) continues from Home Assistant's last
-  stored hour, so restarts and rescheduling are safe. Only hours newer than that are imported.
+  stored hour, so restarts and rescheduling are safe. Hours newer than that are appended; hours the
+  utility publishes late before it are backfilled (see Backfills below).
 - **First import** starts the total at zero at the oldest fetched hour. Raise `LOOKBACK_DAYS`
   (max 31) before the first run to backfill more history.
 - **Gaps.** If the newest stored hour is up to 48 hours before the fetched window, the total
@@ -84,6 +85,13 @@ How it behaves:
   `HA_STATISTIC_ID` to start a separate series and keep the old one.
 - **Late hours.** If an hour in the middle of the fetched window is still unpublished, later hours
   wait until it arrives so none is skipped. Gaps older than 72 hours are treated as permanent. With the import enabled the lookback is at least 5 days so held-back hours stay in the window.
+- **Backfills.** Idaho Power sometimes publishes an hour days late. When a fetched hour falls before
+  the newest stored hour and Home Assistant has no row for it, the import inserts it and rewrites
+  the stored rows after it with shifted sums, so the running total stays continuous and the Energy
+  dashboard never shows a negative bar or a spike at the boundary. The cost and device-cost
+  statistics are re-priced from the same hour, because the backfilled kWh move the month's tier
+  position and change the price of every later hour. `..._backfilled_hours` reports how many hours
+  the last import backfilled; alert on it rising if you want to know when a gap finally fills.
 - **Safety checks.** The importer refuses an existing statistic that isn't a kWh sum, never
   follows redirects, and confirms the newest hour is visible in Home Assistant before reporting
   success. `http://` URLs are only allowed for loopback hosts unless `HA_ALLOW_INSECURE=true`.
@@ -150,5 +158,7 @@ that survives Home Assistant restarts (add it under Individual devices), and pri
 
 A device's cost for an hour appears only once Idaho Power has published that hour (about 3 days
 later), because the tier depends on the house's total so far in the month. The cost is then exact
-for the tier the house was in, and is never revised. Energy for VictoriaMetrics devices is
-available sooner. A device sensor with no statistics yet is skipped, not an error.
+for the tier the house was in; it is revised only if Idaho Power backfills an earlier hour, which
+moves the month's tier position and re-prices every later hour (see Backfills). Energy for
+VictoriaMetrics devices is available sooner. A device sensor with no statistics yet is skipped, not
+an error.

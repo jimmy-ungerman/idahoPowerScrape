@@ -68,7 +68,7 @@ func TestImportCostTiersAndServiceCharge(t *testing.T) {
 	// Dec 1 00:00 in Boise (MST) is 07:00 UTC.
 	t0 := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
 	u := &Usage{Readings: hours(t0, 500, 500, 500), Timezone: "America/Boise"}
-	if err := h.Import(ctx, u); err != nil {
+	if _, err := h.Import(ctx, u); err != nil {
 		t.Fatal(err)
 	}
 	cost := fake.stats["idaho_power:grid_cost"]
@@ -91,7 +91,7 @@ func TestImportCostTiersAndServiceCharge(t *testing.T) {
 
 	// A later window continues the tier position and the running total.
 	u.Readings = hours(t0, 500, 500, 500, 1200)
-	if err := h.Import(ctx, u); err != nil {
+	if _, err := h.Import(ctx, u); err != nil {
 		t.Fatal(err)
 	}
 	h4 := energyCost(time.December, 1500, 1200) // crosses 2,000 kWh
@@ -105,7 +105,7 @@ func TestImportCostNoServiceChargeForPartMonth(t *testing.T) {
 	defer srv.Close()
 	h := newCostImporter(t, srv)
 	t0 := time.Date(2026, 12, 5, 7, 0, 0, 0, time.UTC) // Dec 5, mid-month
-	if err := h.Import(context.Background(), &Usage{Readings: hours(t0, 10), Timezone: "America/Boise"}); err != nil {
+	if _, err := h.Import(context.Background(), &Usage{Readings: hours(t0, 10), Timezone: "America/Boise"}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := fake.stats["idaho_power:grid_cost"][t0.UnixMilli()], energyCost(time.December, 0, 10); !near(got, want) {
@@ -133,7 +133,7 @@ func TestMonthToDate(t *testing.T) {
 	// hours must not count towards December.
 	t0 := time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC)
 	u := &Usage{Readings: hours(t0, 10, 10, 3, 4), Timezone: "America/Boise"}
-	if err := h.Import(context.Background(), u); err != nil {
+	if _, err := h.Import(context.Background(), u); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
@@ -175,7 +175,7 @@ func TestDeviceCostFollowsTheHousesTier(t *testing.T) {
 		fake.set("sensor.rack_energy", t0.Add(time.Duration(i)*time.Hour), float64(i+1))
 	}
 	u := &Usage{Readings: hours(t0, 500, 500, 500), Timezone: "America/Boise"}
-	if err := h.Import(context.Background(), u); err != nil {
+	if _, err := h.Import(context.Background(), u); err != nil {
 		t.Fatal(err)
 	}
 	rate := func(before float64) float64 { return energyCost(time.December, before, 500) / 500 }
@@ -201,7 +201,7 @@ func TestDeviceCostFollowsTheHousesTier(t *testing.T) {
 	// A later import continues from the stored total.
 	fake.set("sensor.rack_energy", t0.Add(3*time.Hour), 4)
 	u.Readings = hours(t0, 500, 500, 500, 1200)
-	if err := h.Import(context.Background(), u); err != nil {
+	if _, err := h.Import(context.Background(), u); err != nil {
 		t.Fatal(err)
 	}
 	r4 := energyCost(time.December, 1500, 1200) / 1200
@@ -215,7 +215,7 @@ func TestDeviceWithoutStatisticsIsSkipped(t *testing.T) {
 	defer srv.Close()
 	h := newDeviceImporter(t, srv, "sensor.not_yet=wall_connector")
 	t0 := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
-	if err := h.Import(context.Background(), &Usage{Readings: hours(t0, 5), Timezone: "America/Boise"}); err != nil {
+	if _, err := h.Import(context.Background(), &Usage{Readings: hours(t0, 5), Timezone: "America/Boise"}); err != nil {
 		t.Fatalf("a missing device sensor must not fail the import: %v", err)
 	}
 	if len(fake.stats["idaho_power:wall_connector_cost"]) != 0 || len(fake.stats["idaho_power:grid_cost"]) != 1 {
