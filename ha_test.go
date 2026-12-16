@@ -504,6 +504,42 @@ func TestCyclePublishesMonthToDate(t *testing.T) {
 	}
 }
 
+// TestCyclePublishesBackfilledHours proves a non-zero backfill count flows from
+// Import through cycle into the /usage field operators alert on. The scrape
+// includes the 01:00 hour Home Assistant never got, so the import backfills one
+// hour and ha_backfilled_hours is 1.
+func TestCyclePublishesBackfilledHours(t *testing.T) {
+	resetCache(t)
+	t.Setenv("API_TOKEN", "secret")
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+
+	// Home Assistant has 00:00 (1 kWh) and 02:00 (3 kWh); 01:00 was never
+	// published, so the total jumped 1 -> 3.
+	fake.set(defaultStatisticID, t0, 1)
+	fake.set(defaultStatisticID, t2, 3)
+	scrape := func() (*Usage, error) {
+		return &Usage{Readings: []Reading{{Start: t0, KWh: 1}, {Start: t1, KWh: 2}, {Start: t2, KWh: 1}}, Timezone: "UTC"}, nil
+	}
+	if !cycle(ctx, scrape, h) {
+		t.Fatal("cycle failed")
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/usage", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	usageHandler(rec, req)
+	var body map[string]any
+	json.NewDecoder(rec.Body).Decode(&body)
+	if v, ok := body["ha_backfilled_hours"]; !ok || v != 1.0 {
+		t.Errorf("ha_backfilled_hours in /usage = %v (present=%v), want 1", v, ok)
+	}
+}
+
 // rawWAServer starts a websocket server that accepts a connection and runs fn on
 // it. Unlike fakeHA it performs no authentication, so tests can drive connect()'s
 // greeting and auth-reply error paths and call()'s failure modes.
@@ -1236,6 +1272,46 @@ func TestImportBackfillsLateHour(t *testing.T) {
 	}
 }
 
+// TestImportBackfillsLateHourAndImportsNewerHours proves a backfill and newer
+// hours are imported in the same pass. When a late hour arrives in a window
+// that also contains hours newer than the statistic's last row, the rewrite
+// extends to the newest reading, so the new hours are not skipped until the
+// next poll.
+//
+// Home Assistant has 00:00 (1 kWh) and 02:00 (3 kWh); 01:00 was never
+// published, so the total jumped 1 -> 3. The window also carries 03:00 (5 kWh),
+// newer than the last stored hour. After the backfill the running total is
+// 1, 3, 5, 10: 01:00 is inserted (1+2), 02:00 is shifted by +2 (3+2), and 03:00
+// continues from 02:00 (5+5).
+func TestImportBackfillsLateHourAndImportsNewerHours(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	t1, t2, t3 := t0.Add(time.Hour), t0.Add(2*time.Hour), t0.Add(3*time.Hour)
+
+	fake.set(defaultStatisticID, t0, 1)
+	fake.set(defaultStatisticID, t2, 3)
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 1}, {Start: t1, KWh: 2}, {Start: t2, KWh: 1}, {Start: t3, KWh: 5}}}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("backfilled = %d, want 1", n)
+	}
+
+	got := fake.stats[defaultStatisticID]
+	if len(got) != 4 {
+		t.Fatalf("stored rows = %d, want 4: %v", len(got), got)
+	}
+	if got[t0.UnixMilli()] != 1 || got[t1.UnixMilli()] != 3 || got[t2.UnixMilli()] != 5 || got[t3.UnixMilli()] != 10 {
+		t.Errorf("sums = %v, want 1/3/5/10", got)
+	}
+}
+
 // ones returns n 1.0 values.
 func ones(n int) []float64 {
 	out := make([]float64, n)
@@ -1306,6 +1382,58 @@ func TestImportCostBackfillRepricesTier(t *testing.T) {
 	}
 }
 
+// TestImportCostBackfillAppendsWhenCostLags proves the cost statistic picks up
+// the hours between itself and a consumption backfill when it trails the
+// backfill. Same shape as TestImportCostBackfillRepricesTier, but the cost
+// statistic only has 10:00: its 12:00 import failed, so its last row is before
+// the backfilled 11:00. There are no rows to rewrite, so 11:00 and 12:00 are
+// priced from the re-priced month and appended on top of the stored 10:00:
+// 11:00 = 75.6016114 + 22.10944695 = 97.71105835,
+// 12:00 = 97.71105835 + 11.30921675 = 109.0202751 (same hand-worked c1/c2 as
+// the tier test above).
+func TestImportCostBackfillAppendsWhenCostLags(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newCostImporter(t, srv)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	const costID = "idaho_power:grid_cost"
+
+	// Home Assistant has 10:00 (700 kWh) and 12:00 (100 kWh) of consumption;
+	// 11:00 was never published. The cost statistic only has 10:00.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t2, 800)
+	fake.set(costID, t0, 75.6016114)
+	fake.units[costID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("backfilled = %d, want 1", n)
+	}
+
+	// Consumption: 11:00 inserted, 12:00 shifted by +200.
+	cons := fake.stats[defaultStatisticID]
+	if cons[t0.UnixMilli()] != 700 || cons[t1.UnixMilli()] != 900 || cons[t2.UnixMilli()] != 1000 {
+		t.Errorf("consumption = %v, want 700/900/1000", cons)
+	}
+	// Cost: 11:00 and 12:00 appended at the re-priced cost on the stored 10:00.
+	cost := fake.stats[costID]
+	if !near(cost[t0.UnixMilli()], 75.6016114) {
+		t.Errorf("10:00 cost = %v, want 75.6016114 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 97.71105835) {
+		t.Errorf("11:00 cost = %v, want 97.71105835 (c0+c1)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 109.0202751) {
+		t.Errorf("12:00 cost = %v, want 109.0202751 (c0+c1+c2, tier 2)", cost[t2.UnixMilli()])
+	}
+}
+
 // TestImportDeviceCostBackfillReprices proves a consumption backfill re-prices
 // a device's cost statistic too. The rack draws 1 kWh each hour; the house's
 // blended rate for an hour is that hour's tiered cost per kWh, so when the
@@ -1359,5 +1487,79 @@ func TestImportDeviceCostBackfillReprices(t *testing.T) {
 	}
 	if !near(cost[t2.UnixMilli()], 0.33164170425) {
 		t.Errorf("12:00 device cost = %v, want 0.33164170425 (tier-2 rate)", cost[t2.UnixMilli()])
+	}
+}
+
+// TestImportDeviceCostBackfillAppendsWhenDeviceLags proves a device whose cost
+// statistic trails a consumption backfill gets every hour after its last row
+// appended at the re-priced rates, not skipped. The rack's cost statistic only
+// has 10:00 (its later imports failed), while the house has already imported
+// 13:00. The backfill at 12:00 re-prices 11:00-13:00; because the device's last
+// row (10:00) is before the backfill, those hours are appended at the new
+// rates. Without the "device lags the backfill" branch the device would take the
+// rewrite path, which skips every hour before the backfill, so 11:00 would
+// never be written -- a permanent gap in the device's cost.
+//
+// Rates (house cost per kWh, from the tier math above):
+//
+//	rate(11:00) = energyCost(Dec,700,100)/100 = 10.8002302/100  = 0.108002302
+//	rate(12:00) = energyCost(Dec,800,100)/100 = 11.30921675/100 = 0.1130921675
+//	rate(13:00) = energyCost(Dec,900,100)/100 = 11.30921675/100 = 0.1130921675
+//
+// The rack draws 1 kWh each hour. Seeded (12:00 missing) the house total jumped
+// 800 -> 900, so 12:00 and 13:00 price in tier 2. After the backfill the rack's
+// cost is 11:00 = 0.108002302+0.108002302 = 0.216004604,
+// 12:00 = 0.216004604+0.1130921675 = 0.3290967715,
+// 13:00 = 0.3290967715+0.1130921675 = 0.442188939.
+func TestImportDeviceCostBackfillAppendsWhenDeviceLags(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2, t3 := t0.Add(time.Hour), t0.Add(2*time.Hour), t0.Add(3*time.Hour)
+	const deviceCostID = "idaho_power:homelab_rack_cost"
+
+	// The house has 10:00, 11:00 and 13:00; 12:00 was never published. The
+	// house cost statistic has 10:00 and 13:00. The rack's own cost statistic
+	// only has 10:00 -- its later imports failed -- so it trails the backfill.
+	// The rack's energy (1 kWh each hour) has all four hours.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 800)
+	fake.set(defaultStatisticID, t3, 900)
+	fake.set("idaho_power:grid_cost", t0, 75.6016114)
+	fake.set("idaho_power:grid_cost", t3, 86.4018416)
+	fake.units["idaho_power:grid_cost"] = "USD"
+	fake.set(deviceCostID, t0, 0.108002302)
+	fake.units[deviceCostID] = "USD"
+	fake.set("sensor.rack_energy", t0, 1)
+	fake.set("sensor.rack_energy", t1, 2)
+	fake.set("sensor.rack_energy", t2, 3)
+	fake.set("sensor.rack_energy", t3, 4)
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 100}, {Start: t2, KWh: 100}, {Start: t3, KWh: 100}}, Timezone: "UTC"}
+	if _, err := h.Import(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+
+	// Consumption: 12:00 inserted, 13:00 shifted by +100.
+	cons := fake.stats[defaultStatisticID]
+	if cons[t0.UnixMilli()] != 700 || cons[t1.UnixMilli()] != 800 || cons[t2.UnixMilli()] != 900 || cons[t3.UnixMilli()] != 1000 {
+		t.Errorf("consumption = %v, want 700/800/900/1000", cons)
+	}
+	// Device cost: 11:00-13:00 appended at the re-priced rates on the stored
+	// 10:00. The lagging branch must not skip 11:00.
+	cost := fake.stats[deviceCostID]
+	if !near(cost[t0.UnixMilli()], 0.108002302) {
+		t.Errorf("10:00 device cost = %v, want 0.108002302 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 0.216004604) {
+		t.Errorf("11:00 device cost = %v, want 0.216004604 (appended at tier-1 rate)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 0.3290967715) {
+		t.Errorf("12:00 device cost = %v, want 0.3290967715", cost[t2.UnixMilli()])
+	}
+	if !near(cost[t3.UnixMilli()], 0.442188939) {
+		t.Errorf("13:00 device cost = %v, want 0.442188939 (tier-2 rate)", cost[t3.UnixMilli()])
 	}
 }

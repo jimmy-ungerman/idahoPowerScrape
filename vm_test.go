@@ -159,6 +159,107 @@ func TestImportVMEnergyBackfillsLateHour(t *testing.T) {
 	}
 }
 
+// TestImportVMEnergyBackfillsMultipleLateHours proves a scrape outage that
+// drops several consecutive hours is backfilled in order. The missing hours are
+// collected from a map, so without the sort the earliest is not reliably first
+// and the anchor is wrong: hours before the randomly chosen first missing hour
+// would be skipped. (Go randomizes map iteration, so a run with the sort removed
+// fails only when the first missing hour drawn is not the earliest; with four
+// missing hours that is a 3-in-4 chance per run.)
+//
+// The energy statistic has 00:00 (1 kWh) and 05:00 (5 kWh); 01:00-04:00 were
+// missing from VictoriaMetrics on the last run, so the total jumped 1 -> 5.
+// VictoriaMetrics now has all six hours. After the backfill the running total is
+// 1, 2, 3, 4, 5, 9: 01:00-04:00 are inserted in order and 05:00 is shifted by
+// +4.
+func TestImportVMEnergyBackfillsMultipleLateHours(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	vm, vmSrv := newFakeVM()
+	defer vmSrv.Close()
+	h := newCostImporter(t, srv)
+	setupVMDevice(t, h, vmSrv.URL)
+	d := h.devices[0]
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	fake.set(d.energyID, t0, 1)
+	fake.set(d.energyID, t0.Add(5*time.Hour), 5)
+	for i := 0; i <= 5; i++ {
+		vm.kwh[t0.Add(time.Duration(i)*time.Hour).Unix()] = 1
+	}
+	h.now = func() time.Time { return t0.Add(6 * time.Hour) } // last complete hour is 05:00
+
+	hc, err := h.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	if _, err := h.importVMEnergy(ctx, hc, d, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	energy := fake.stats[d.energyID]
+	if len(energy) != 6 {
+		t.Fatalf("energy rows = %d, want 6: %v", len(energy), energy)
+	}
+	want := []float64{1, 2, 3, 4, 5, 9}
+	for i, w := range want {
+		if got := energy[t0.Add(time.Duration(i)*time.Hour).UnixMilli()]; got != w {
+			t.Errorf("energy at +%dh = %v, want %v (all: %v)", i, got, w, energy)
+		}
+	}
+}
+
+// TestImportVMEnergyBackfillImportsNewerHours proves a VM energy backfill and
+// newer hours are imported in the same pass: when a late hour arrives and
+// VictoriaMetrics also has hours newer than the statistic's last row, the
+// rewrite extends to the newest hour, so the new hours are not skipped until the
+// next run.
+//
+// The energy statistic has 00:00 (1 kWh) and 02:00 (2 kWh); 01:00 was missing
+// on the last run, so the total jumped 1 -> 2. VictoriaMetrics now has 00:00
+// through 04:00. After the backfill the running total is 1, 2, 3, 4, 5: 01:00 is
+// inserted (1+1), 02:00 shifted by +1 (2+1), 03:00 and 04:00 appended.
+func TestImportVMEnergyBackfillImportsNewerHours(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	vm, vmSrv := newFakeVM()
+	defer vmSrv.Close()
+	h := newCostImporter(t, srv)
+	setupVMDevice(t, h, vmSrv.URL)
+	d := h.devices[0]
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	fake.set(d.energyID, t0, 1)
+	fake.set(d.energyID, t0.Add(2*time.Hour), 2)
+	for i := 0; i <= 4; i++ {
+		vm.kwh[t0.Add(time.Duration(i)*time.Hour).Unix()] = 1
+	}
+	h.now = func() time.Time { return t0.Add(5 * time.Hour) } // last complete hour is 04:00
+
+	hc, err := h.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	if _, err := h.importVMEnergy(ctx, hc, d, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	energy := fake.stats[d.energyID]
+	if len(energy) != 5 {
+		t.Fatalf("energy rows = %d, want 5: %v", len(energy), energy)
+	}
+	want := []float64{1, 2, 3, 4, 5}
+	for i, w := range want {
+		if got := energy[t0.Add(time.Duration(i)*time.Hour).UnixMilli()]; got != w {
+			t.Errorf("energy at +%dh = %v, want %v (all: %v)", i, got, w, energy)
+		}
+	}
+}
+
 func TestVMHourlyKWh(t *testing.T) {
 	vm, srv := newFakeVM()
 	defer srv.Close()
