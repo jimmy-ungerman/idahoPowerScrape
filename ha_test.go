@@ -26,6 +26,7 @@ type fakeHA struct {
 	units        map[string]string // registered statistic_id -> unit
 	noCommit     bool              // accept imports but never store them
 	holdReadback func()            // if set, called instead of answering a statistics query made after an import
+	failBefore   time.Time         // if set, statistics queries starting before it reply with an error
 }
 
 func newFakeHA(token string) (*fakeHA, *httptest.Server) {
@@ -80,6 +81,17 @@ func (f *fakeHA) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		switch msg["type"] {
 		case "recorder/statistics_during_period":
+			if !f.failBefore.IsZero() {
+				from, _ := time.Parse(time.RFC3339, msg["start_time"].(string))
+				if from.Before(f.failBefore) {
+					// Simulate a transient failure of a statistics query, like
+					// a websocket error mid-import.
+					f.mu.Unlock()
+					wsjson.Write(ctx, c, map[string]any{"id": id, "type": "result", "success": false,
+						"error": map[string]any{"code": "home_assistant_error", "message": "simulated query failure"}})
+					continue
+				}
+			}
 			if f.imports > 0 && f.holdReadback != nil {
 				// Never reply: the client is left blocked reading the readback.
 				f.holdReadback()
@@ -1312,6 +1324,103 @@ func TestImportBackfillsLateHourAndImportsNewerHours(t *testing.T) {
 	}
 }
 
+// TestImportBackfillAnchorsOnPredecessorOutsideLookback proves a backfill is
+// anchored on the true predecessor even when that predecessor is older than the
+// 48-hour lookback window, and that the history search picks the *newest*
+// stored hour at or before the gap. Two stored hours (500 at Dec 1 00:00, 512
+// at Dec 1 12:00) precede the gap and both fall outside the window, but the
+// fetched window starts at Dec 5 (the late hour) with a newer stored row at
+// Dec 5 01:00, so the bounded sums map has no hour before the gap. Anchoring on
+// zero would write the backfilled hour as 1 and show a negative bar plus a
+// compensating spike; anchoring on the oldest candidate would drop the 12 kWh
+// between them. The importer must search back and anchor on 512.
+func TestImportBackfillAnchorsOnPredecessorOutsideLookback(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	ctx := context.Background()
+	pre := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) // older predecessor, 96h before the late hour
+	pre2 := pre.Add(12 * time.Hour)                     // Dec 1 12:00, the newest predecessor
+	first := pre.Add(96 * time.Hour)                    // Dec 5 00:00, the late hour
+	newer := first.Add(time.Hour)                       // Dec 5 01:00, already stored
+
+	// Both predecessors are outside the 48h window; Dec 5 01:00 (513) is inside
+	// it. The late Dec 5 00:00 hour has no row.
+	fake.set(defaultStatisticID, pre, 500)
+	fake.set(defaultStatisticID, pre2, 512)
+	fake.set(defaultStatisticID, newer, 513)
+
+	u := &Usage{Readings: []Reading{{Start: first, KWh: 1}, {Start: newer, KWh: 1}}}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("backfilled = %d, want 1", n)
+	}
+
+	// The backfilled hour anchors on 512, the newest predecessor, not 0 and not
+	// the older 500: Dec 5 00:00 = 513 and the stored Dec 5 01:00 shifts by +1
+	// to 514. Both predecessors are untouched.
+	got := fake.stats[defaultStatisticID]
+	if got[pre.UnixMilli()] != 500 {
+		t.Errorf("older predecessor sum = %v, want 500 (unchanged)", got[pre.UnixMilli()])
+	}
+	if got[pre2.UnixMilli()] != 512 {
+		t.Errorf("newest predecessor sum = %v, want 512 (unchanged)", got[pre2.UnixMilli()])
+	}
+	if got[first.UnixMilli()] != 513 {
+		t.Errorf("backfilled hour sum = %v, want 513 (anchored on 512, not 0 or 500)", got[first.UnixMilli()])
+	}
+	if got[newer.UnixMilli()] != 514 {
+		t.Errorf("newer hour sum = %v, want 514", got[newer.UnixMilli()])
+	}
+}
+
+// TestImportFailsWhenAnchorQueryFails proves a failed anchor query fails the
+// import instead of anchoring the rewrite at zero. The predecessor is outside
+// the lookback window, so the fallback history query fires; when Home
+// Assistant answers it with an error, the importer must not commit anything --
+// a rewrite anchored on a swallowed error would restart the total at zero.
+func TestImportFailsWhenAnchorQueryFails(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	ctx := context.Background()
+	pre := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) // predecessor, outside the window
+	first := pre.Add(72 * time.Hour)                    // Dec 4 00:00, the late hour
+	newer := first.Add(time.Hour)                       // Dec 4 01:00, already stored
+
+	fake.set(defaultStatisticID, pre, 500)
+	fake.set(defaultStatisticID, newer, 501)
+
+	// The anchor's fallback history query starts 31 days back (predecessor-
+	// Window), far earlier than the lastStat/statSums queries (48h back). Fail
+	// only queries starting before mid-November, so the fallback is the one
+	// that fails.
+	fake.failBefore = time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+
+	u := &Usage{Readings: []Reading{{Start: first, KWh: 1}, {Start: newer, KWh: 1}}}
+	_, err := h.Import(ctx, u)
+	if err == nil {
+		t.Fatal("Import succeeded; want a predecessor read error")
+	}
+	if !strings.Contains(err.Error(), "predecessor") {
+		t.Errorf("error = %v, want it to mention the predecessor read", err)
+	}
+	if fake.imports != 0 {
+		t.Errorf("imports = %d, want 0 (nothing may commit when the anchor is unknown)", fake.imports)
+	}
+	// The stored statistic is untouched.
+	got := fake.stats[defaultStatisticID]
+	if got[pre.UnixMilli()] != 500 || got[newer.UnixMilli()] != 501 {
+		t.Errorf("stored rows = %v, want 500/501 unchanged", got)
+	}
+	if _, ok := got[first.UnixMilli()]; ok {
+		t.Error("the late hour was written despite the failed anchor query")
+	}
+}
+
 // ones returns n 1.0 values.
 func ones(n int) []float64 {
 	out := make([]float64, n)
@@ -1431,6 +1540,232 @@ func TestImportCostBackfillAppendsWhenCostLags(t *testing.T) {
 	}
 	if !near(cost[t2.UnixMilli()], 109.0202751) {
 		t.Errorf("12:00 cost = %v, want 109.0202751 (c0+c1+c2, tier 2)", cost[t2.UnixMilli()])
+	}
+}
+
+// TestImportCostRepairsAfterInterruptedReprice proves a failed cost re-pricing
+// is recoverable. A previous run committed the consumption backfill (11:00 is
+// present, the total is 700/900/1000) but its cost re-pricing failed, so the
+// cost statistic still has only 10:00 and 12:00 and 12:00 carries the stale
+// tier-1 total. This run sees no missing consumption row, so it must notice the
+// cost statistic is missing the 11:00 row and re-price from there: 11:00 =
+// 75.6016114+22.10944695 = 97.71105835, 12:00 = 97.71105835+11.30921675 =
+// 109.0202751. Without the repair the append-only branch would skip 11:00 and
+// leave the cost statistic permanently wrong.
+func TestImportCostRepairsAfterInterruptedReprice(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newCostImporter(t, srv)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	const costID = "idaho_power:grid_cost"
+
+	// Consumption is already backfilled (11:00 present). The cost statistic is
+	// stale: it has 10:00 and 12:00 but not 11:00, and 12:00 is the old total.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 900)
+	fake.set(defaultStatisticID, t2, 1000)
+	fake.set(costID, t0, 75.6016114)
+	fake.set(costID, t2, 86.4018416)
+	fake.units[costID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0 (consumption already committed)", n)
+	}
+
+	// The cost statistic is repaired: 11:00 inserted and 12:00 re-priced.
+	cost := fake.stats[costID]
+	if !near(cost[t0.UnixMilli()], 75.6016114) {
+		t.Errorf("10:00 cost = %v, want 75.6016114 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 97.71105835) {
+		t.Errorf("11:00 cost = %v, want 97.71105835 (re-priced after the interrupted run)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 109.0202751) {
+		t.Errorf("12:00 cost = %v, want 109.0202751 (re-priced, tier 2)", cost[t2.UnixMilli()])
+	}
+	// The consumption statistic is untouched: the repair must not re-import it.
+	cons := fake.stats[defaultStatisticID]
+	if cons[t0.UnixMilli()] != 700 || cons[t1.UnixMilli()] != 900 || cons[t2.UnixMilli()] != 1000 {
+		t.Errorf("consumption = %v, want 700/900/1000 unchanged", cons)
+	}
+}
+
+// TestImportCostAnchorsOnPredecessorOutsideLookback proves the cost re-pricing
+// anchors on the true predecessor even when it is older than the 48-hour
+// window. The cost statistic has 500 at Dec 9 00:00 -- before the window that
+// starts at first-48h = Dec 9 10:00 -- then a hole until a stale 12:00 row.
+// Consumption is already complete, so the repair path re-prices from the first
+// fetched hour (10:00). Anchoring on the bounded map alone would find no
+// predecessor and rewrite anchored at zero, dropping the stored 500; the
+// importer must search back and anchor on it.
+//
+// Dollars (c0 = 75.6016114, c1 = 22.10944695, c2 = 11.30921675, as in
+// TestImportCostBackfillRepricesTier): 10:00 = 500+c0 = 575.6016114,
+// 11:00 = 575.6016114+c1 = 597.71105835, 12:00 = 597.71105835+c2 =
+// 609.0202751. The Dec 9 row is untouched.
+func TestImportCostAnchorsOnPredecessorOutsideLookback(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newCostImporter(t, srv)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	pre := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC) // outside first-48h
+	const costID = "idaho_power:grid_cost"
+
+	// Consumption is complete: no backfill, the repair path must fire.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 900)
+	fake.set(defaultStatisticID, t2, 1000)
+	// The cost statistic: 500 before the window, a stale 12:00 row inside it,
+	// and nothing at 10:00 or 11:00.
+	fake.set(costID, pre, 500)
+	fake.set(costID, t2, 586.4018416)
+	fake.units[costID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0 (consumption already committed)", n)
+	}
+
+	cost := fake.stats[costID]
+	if !near(cost[pre.UnixMilli()], 500) {
+		t.Errorf("Dec 9 cost = %v, want 500 (unchanged)", cost[pre.UnixMilli()])
+	}
+	if !near(cost[t0.UnixMilli()], 575.6016114) {
+		t.Errorf("10:00 cost = %v, want 575.6016114 (500+c0, anchored on the predecessor)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 597.71105835) {
+		t.Errorf("11:00 cost = %v, want 597.71105835", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 609.0202751) {
+		t.Errorf("12:00 cost = %v, want 609.0202751 (re-priced, tier 2)", cost[t2.UnixMilli()])
+	}
+}
+
+// TestImportCostInSyncLeavesRowsUntouched proves the interrupted-repricing
+// repair does not fire when the cost statistic is in sync. Consumption is
+// complete and every fetched hour has a cost row, so the append-only branch
+// must find nothing to price and commit nothing. The stored rows carry a 1000
+// offset from history before the fetched window (1075.6016114 = 1000+c0,
+// 1097.71105835 = 1000+c0+c1, 1109.0202751 = 1000+c0+c1+c2); a repair that
+// fired anyway would re-price from the window start anchored at zero and drop
+// the offset, so every row must come back unchanged.
+func TestImportCostInSyncLeavesRowsUntouched(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newCostImporter(t, srv)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	const costID = "idaho_power:grid_cost"
+
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 900)
+	fake.set(defaultStatisticID, t2, 1000)
+	fake.set(costID, t0, 1075.6016114)
+	fake.set(costID, t1, 1097.71105835)
+	fake.set(costID, t2, 1109.0202751)
+	fake.units[costID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0", n)
+	}
+
+	cost := fake.stats[costID]
+	if !near(cost[t0.UnixMilli()], 1075.6016114) {
+		t.Errorf("10:00 cost = %v, want 1075.6016114 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 1097.71105835) {
+		t.Errorf("11:00 cost = %v, want 1097.71105835 (unchanged)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 1109.0202751) {
+		t.Errorf("12:00 cost = %v, want 1109.0202751 (unchanged)", cost[t2.UnixMilli()])
+	}
+	// The consumption statistic is untouched too.
+	cons := fake.stats[defaultStatisticID]
+	if cons[t0.UnixMilli()] != 700 || cons[t1.UnixMilli()] != 900 || cons[t2.UnixMilli()] != 1000 {
+		t.Errorf("consumption = %v, want 700/900/1000 unchanged", cons)
+	}
+}
+
+// TestImportDeviceCostRepairsAfterInterruptedReprice proves the repair of an
+// interrupted repricing extends to device cost statistics. A previous run
+// committed the consumption backfill but failed before either cost statistic
+// committed: the house cost is missing 11:00 and the rack's cost has stale
+// 11:00/12:00 rows (999). This run must re-price both from 11:00. The rack
+// draws 1 kWh each hour, so with the rates from TestImportDeviceCostBackfill-
+// Reprices: 11:00 = 0.108002302+0.11054723475 = 0.21854953675, 12:00 =
+// 0.21854953675+0.1130921675 = 0.33164170425. Without the repair boundary
+// reaching importDeviceCost, the rack's rows would keep 999 and drop its
+// charge from every later total.
+func TestImportDeviceCostRepairsAfterInterruptedReprice(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	const deviceCostID = "idaho_power:homelab_rack_cost"
+
+	// Consumption is already backfilled (11:00 present). Both cost statistics
+	// are stale: the house cost has no 11:00 row, the rack's has 999 rows for
+	// 11:00 and 12:00 so a skipped hour cannot pass.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 900)
+	fake.set(defaultStatisticID, t2, 1000)
+	fake.set("idaho_power:grid_cost", t0, 75.6016114)
+	fake.set("idaho_power:grid_cost", t2, 86.4018416)
+	fake.units["idaho_power:grid_cost"] = "USD"
+	fake.set(deviceCostID, t0, 0.108002302)
+	fake.set(deviceCostID, t1, 999)
+	fake.set(deviceCostID, t2, 999)
+	fake.units[deviceCostID] = "USD"
+	fake.set("sensor.rack_energy", t0, 1)
+	fake.set("sensor.rack_energy", t1, 2)
+	fake.set("sensor.rack_energy", t2, 3)
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0 (consumption already committed)", n)
+	}
+
+	house := fake.stats["idaho_power:grid_cost"]
+	if !near(house[t1.UnixMilli()], 97.71105835) {
+		t.Errorf("11:00 house cost = %v, want 97.71105835 (re-priced)", house[t1.UnixMilli()])
+	}
+	if !near(house[t2.UnixMilli()], 109.0202751) {
+		t.Errorf("12:00 house cost = %v, want 109.0202751 (re-priced, tier 2)", house[t2.UnixMilli()])
+	}
+	cost := fake.stats[deviceCostID]
+	if !near(cost[t0.UnixMilli()], 0.108002302) {
+		t.Errorf("10:00 device cost = %v, want 0.108002302 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 0.21854953675) {
+		t.Errorf("11:00 device cost = %v, want 0.21854953675 (re-priced from the repair boundary)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 0.33164170425) {
+		t.Errorf("12:00 device cost = %v, want 0.33164170425", cost[t2.UnixMilli()])
 	}
 }
 

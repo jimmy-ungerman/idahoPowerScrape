@@ -287,6 +287,43 @@ func (hc *haConn) statSums(ctx context.Context, id string, from time.Time) (map[
 	return out, nil
 }
 
+// predecessorWindow bounds how far back anchorSum searches for the hour before
+// a backfill when the bounded sums map does not contain it. It matches the
+// maximum lookback, so a predecessor within any fetched window is found.
+const predecessorWindow = 31 * 24 * time.Hour
+
+// anchorSum returns the running total to anchor a rewrite at: the newest stored
+// hour at or before t, from the bounded sums map. When that map has no such
+// hour -- the predecessor is older than the lookback window -- it searches the
+// statistic's history, so the rewrite is not anchored at zero, which would drop
+// the stored total and show as negative use. It returns 0 only when the series
+// genuinely has no hour at or before t.
+func (hc *haConn) anchorSum(ctx context.Context, id string, sums map[int64]float64, t time.Time) (float64, error) {
+	if sum := sumAtOrBefore(sums, t); sum != 0 {
+		return sum, nil
+	}
+	var res map[string][]statRow
+	err := hc.call(ctx, map[string]any{
+		"type":          "recorder/statistics_during_period",
+		"start_time":    t.Add(-predecessorWindow).UTC().Format(time.RFC3339),
+		"statistic_ids": []string{id},
+		"period":        "hour",
+		"types":         []string{"sum"},
+	}, &res)
+	if err != nil {
+		return 0, err
+	}
+	var best int64
+	var sum float64
+	found := false
+	for _, r := range res[id] {
+		if r.Start <= t.UnixMilli() && r.Sum != nil && (!found || r.Start > best) {
+			best, sum, found = r.Start, *r.Sum, true
+		}
+	}
+	return sum, nil // 0 when the series genuinely starts at or after t
+}
+
 type importStat struct {
 	Start string  `json:"start"`
 	State float64 `json:"state"`
@@ -582,7 +619,11 @@ func (h *haImporter) importConsumption(ctx context.Context, hc *haConn, readings
 			inserted[r.Start.UnixMilli()] = r.KWh
 		}
 	}
-	stats := backfillStats(sumAtOrBefore(sums, m1.Add(-time.Hour)), m1, end, sums, inserted)
+	anchor, aerr := hc.anchorSum(ctx, h.statisticID, sums, m1.Add(-time.Hour))
+	if aerr != nil {
+		return backfill{}, fmt.Errorf("read %s predecessor: %w", h.statisticID, aerr)
+	}
+	stats := backfillStats(anchor, m1, end, sums, inserted)
 	if err := h.commitConsumption(ctx, hc, stats); err != nil {
 		return backfill{}, err
 	}
@@ -753,6 +794,33 @@ func costMetadata(source, id, name string) map[string]any {
 	}
 }
 
+// findCostGap returns the earliest fetched consumption hour at or before the
+// cost statistic's last row that has no cost row, or the zero time when the
+// cost statistic is in sync. A missing hour means a previous run committed a
+// consumption backfill but its cost re-pricing failed before committing, so the
+// retry must re-price from that hour to repair the statistic.
+func (h *haImporter) findCostGap(ctx context.Context, hc *haConn, readings []Reading, lastStart time.Time) (time.Time, error) {
+	if lastStart.IsZero() || len(readings) == 0 {
+		return time.Time{}, nil // no cost rows yet; the first import prices everything
+	}
+	costSums, err := hc.statSums(ctx, h.costID, readings[0].Start.Add(-baselineSlack))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read existing %s statistics: %w", h.costID, err)
+	}
+	var repairFrom time.Time
+	for _, r := range readings {
+		if r.Start.After(lastStart) {
+			break
+		}
+		if _, ok := costSums[r.Start.UnixMilli()]; !ok {
+			if repairFrom.IsZero() || r.Start.Before(repairFrom) {
+				repairFrom = r.Start
+			}
+		}
+	}
+	return repairFrom, nil
+}
+
 // importCost prices the hours of the consumption statistic that the cost
 // statistics don't cover yet: the whole house first, then each device. When a
 // consumption hour was backfilled, the cost of that hour and of every later
@@ -768,33 +836,53 @@ func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Locat
 	var hours []houseHour
 	var stats []importStat
 	var sum float64
+	deviceBf := bf
 	if bf.first.IsZero() {
-		// Price from the start of the first unpriced hour's month so the tier
-		// position is right even when the window starts mid-month.
-		t0 := first
-		for _, r := range readings {
-			if r.Start.After(lastStart) {
-				t0 = r.Start
-				break
-			}
+		// A previous run may have committed a consumption backfill but failed to
+		// re-price the cost statistic before its commit landed; the retry then
+		// sees no missing consumption row. Detect that interrupted repricing and
+		// repair it, so a failed cost write is recoverable without local state.
+		repairFrom, gerr := h.findCostGap(ctx, hc, readings, lastStart)
+		if gerr != nil {
+			return gerr
 		}
-		hours, err = h.houseHours(ctx, hc, loc, t0)
-		if err != nil {
-			return err
-		}
-		sum = baseSum
-		for _, hr := range hours {
-			if !hr.Start.After(lastStart) {
-				continue
+		if !repairFrom.IsZero() {
+			// Device costs must re-price from the same boundary, or a device
+			// statistic that already has rows past the gap would keep its stale
+			// rows while the house cost is repaired.
+			deviceBf = backfill{first: repairFrom}
+			hours, sum, stats, err = h.repriceCost(ctx, hc, loc, repairFrom, lastStart, baseSum, first)
+			if err != nil {
+				return err
 			}
-			cost := hr.EnergyCost
-			// The service charge goes on the first hour of the billing month. A
-			// first import that starts mid-month gets none for that part-month.
-			if hr.MonthFirst {
-				cost += serviceCharge()
+		} else {
+			// Price from the start of the first unpriced hour's month so the tier
+			// position is right even when the window starts mid-month.
+			t0 := first
+			for _, r := range readings {
+				if r.Start.After(lastStart) {
+					t0 = r.Start
+					break
+				}
 			}
-			sum += cost
-			stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
+			hours, err = h.houseHours(ctx, hc, loc, t0)
+			if err != nil {
+				return err
+			}
+			sum = baseSum
+			for _, hr := range hours {
+				if !hr.Start.After(lastStart) {
+					continue
+				}
+				cost := hr.EnergyCost
+				// The service charge goes on the first hour of the billing month. A
+				// first import that starts mid-month gets none for that part-month.
+				if hr.MonthFirst {
+					cost += serviceCharge()
+				}
+				sum += cost
+				stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
+			}
 		}
 	} else {
 		hours, sum, stats, err = h.repriceCost(ctx, hc, loc, bf.first, lastStart, baseSum, first)
@@ -811,7 +899,7 @@ func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Locat
 
 	var errs []error
 	for _, d := range h.devices {
-		if err := h.importDeviceCost(ctx, hc, d, hours, first, bf); err != nil {
+		if err := h.importDeviceCost(ctx, hc, d, hours, first, deviceBf); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", d.name, err))
 		}
 	}
@@ -837,7 +925,10 @@ func (h *haImporter) repriceCost(ctx context.Context, hc *haConn, loc *time.Loca
 		}
 		// Anchor on the stored total at the hour before the backfill, then add
 		// each re-priced hour's cost.
-		sum := sumAtOrBefore(costSums, firstMissing.Add(-time.Hour))
+		sum, aerr := hc.anchorSum(ctx, h.costID, costSums, firstMissing.Add(-time.Hour))
+		if aerr != nil {
+			return nil, 0, nil, fmt.Errorf("read %s predecessor: %w", h.costID, aerr)
+		}
 		var stats []importStat
 		for _, hr := range hours {
 			if hr.Start.Before(firstMissing) {
@@ -898,9 +989,15 @@ func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, d deviceC
 	}
 	var changes map[int64]float64
 	if d.promql != "" {
-		changes, err = h.importVMEnergy(ctx, hc, d, hours[0].Start)
-		if err != nil {
+		if _, err := h.importVMEnergy(ctx, hc, d, hours[0].Start); err != nil {
 			return err
+		}
+		// Price from the committed HA energy statistic, not the raw VM
+		// samples: an hour VictoriaMetrics has since dropped but Home
+		// Assistant still has must still be priced, or the rewrite below
+		// would skip it and leave its old cost row unreconciled.
+		if changes, err = hc.hourlyChanges(ctx, d.energyID, hours[0].Start); err != nil {
+			return fmt.Errorf("read %s statistics: %w", d.energyID, err)
 		}
 	} else if changes, err = hc.hourlyChanges(ctx, d.source, hours[0].Start); err != nil {
 		return fmt.Errorf("read %s statistics: %w", d.source, err)
@@ -936,7 +1033,11 @@ func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, d deviceC
 		if err != nil {
 			return fmt.Errorf("read existing %s statistics: %w", d.costID, err)
 		}
-		sum = sumAtOrBefore(costSums, bf.first.Add(-time.Hour))
+		var aerr error
+		sum, aerr = hc.anchorSum(ctx, d.costID, costSums, bf.first.Add(-time.Hour))
+		if aerr != nil {
+			return fmt.Errorf("read %s predecessor: %w", d.costID, aerr)
+		}
 		for _, hr := range hours {
 			if hr.Start.Before(bf.first) {
 				continue
@@ -1024,7 +1125,11 @@ func (h *haImporter) importVMEnergy(ctx context.Context, hc *haConn, d deviceCos
 				inserted[s] = v
 			}
 		}
-		stats := backfillStats(sumAtOrBefore(sums, m1.Add(-time.Hour)), m1, end, sums, inserted)
+		anchor, aerr := hc.anchorSum(ctx, d.energyID, sums, m1.Add(-time.Hour))
+		if aerr != nil {
+			return nil, fmt.Errorf("read %s predecessor: %w", d.energyID, aerr)
+		}
+		stats := backfillStats(anchor, m1, end, sums, inserted)
 		if err := h.commitEnergy(ctx, hc, d, stats); err != nil {
 			return nil, err
 		}

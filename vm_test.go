@@ -260,6 +260,71 @@ func TestImportVMEnergyBackfillImportsNewerHours(t *testing.T) {
 	}
 }
 
+// TestImportDeviceCostRepricesHourVMNoLongerSamples proves the device-cost
+// rewrite prices an hour from the committed Home Assistant energy statistic
+// even when VictoriaMetrics has since dropped that hour's sample. The rack's
+// cost statistic has 10:00, 11:00 and 12:00; the house backfills 11:00, so the
+// rack's cost is re-priced from 11:00. VictoriaMetrics no longer returns 11:00,
+// but the HA energy statistic still has it, so 11:00 must be re-priced from the
+// stored energy -- not skipped, which would leave its old cost row unreconciled
+// and drop its charge from every later total.
+//
+// Rates and dollars match TestImportDeviceCostBackfillReprices: the rack draws
+// 1 kWh each hour, so 11:00 = 0.108002302+0.11054723475 = 0.21854953675 and
+// 12:00 = 0.21854953675+0.1130921675 = 0.33164170425. The seeded 11:00/12:00
+// cost rows are 999 so a skipped hour is obvious.
+func TestImportDeviceCostRepricesHourVMNoLongerSamples(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	vm, vmSrv := newFakeVM()
+	defer vmSrv.Close()
+	h := newCostImporter(t, srv)
+	setupVMDevice(t, h, vmSrv.URL)
+	d := h.devices[0]
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+
+	// The house has 10:00 and 12:00; 11:00 was unpublished and is backfilled.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t2, 800)
+	fake.set("idaho_power:grid_cost", t0, 75.6016114)
+	fake.set("idaho_power:grid_cost", t2, 86.4018416)
+	fake.units["idaho_power:grid_cost"] = "USD"
+
+	// The rack's HA energy statistic has all three hours (1 kWh each), but
+	// VictoriaMetrics only still returns 10:00 and 12:00.
+	fake.set(d.energyID, t0, 1)
+	fake.set(d.energyID, t1, 2)
+	fake.set(d.energyID, t2, 3)
+	vm.kwh[t0.Unix()] = 1
+	vm.kwh[t2.Unix()] = 1                                 // 11:00 deliberately absent
+	h.now = func() time.Time { return t2.Add(time.Hour) } // last complete hour is 12:00
+
+	// The rack's cost statistic has all three hours; 11:00 and 12:00 are seeded
+	// with 999 so a skipped hour cannot pass.
+	fake.set(d.costID, t0, 0.108002302)
+	fake.set(d.costID, t1, 999)
+	fake.set(d.costID, t2, 999)
+	fake.units[d.costID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	if _, err := h.Import(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+
+	cost := fake.stats[d.costID]
+	if !near(cost[t0.UnixMilli()], 0.108002302) {
+		t.Errorf("10:00 device cost = %v, want 0.108002302 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 0.21854953675) {
+		t.Errorf("11:00 device cost = %v, want 0.21854953675 (priced from the stored HA energy, not skipped)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 0.33164170425) {
+		t.Errorf("12:00 device cost = %v, want 0.33164170425", cost[t2.UnixMilli()])
+	}
+}
+
 func TestVMHourlyKWh(t *testing.T) {
 	vm, srv := newFakeVM()
 	defer srv.Close()
