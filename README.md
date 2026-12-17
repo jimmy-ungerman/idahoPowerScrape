@@ -44,8 +44,8 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 - `GET /health` — liveness; unauthenticated.
 - `GET /metrics` — Prometheus gauges: `idahopowerscrape_scrape_ok`, `idahopowerscrape_import_ok`, and
   `..._last_scrape_success_timestamp_seconds`, `..._last_import_success_timestamp_seconds`,
-  `..._data_through_timestamp_seconds`, `..._backfill_detected` (1 if the last import filled in late
-  hours; the count is `ha_backfilled_hours` on `/usage`), `..._month_to_date_ok` (0 when the month
+  `..._data_through_timestamp_seconds`, `..._backfill_detected` (1 if the last successful import, or one
+  still being retried, filled in late hours; the count is `ha_backfilled_hours` on `/usage`), `..._month_to_date_ok` (0 when the month
   total is stale after a failed import or read), and `idahopowerscrape_month_to_date_kwh{month}`. Unauthenticated: only flags, timestamps and the month total, no readings or error text. Alert on these.
 - `GET /health/scrape` — fails if the last scrape or Home Assistant import errored, or the data is older than 6h15m. Requires the bearer token.
 

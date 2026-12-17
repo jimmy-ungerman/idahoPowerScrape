@@ -2282,6 +2282,9 @@ func TestCycleKeepsBackfillCountAcrossFailedImport(t *testing.T) {
 	if !stale {
 		t.Error("month-to-date not flagged stale after a failed import")
 	}
+	if !strings.Contains(metricsBody(t), "idahopowerscrape_backfill_detected 1\n") {
+		t.Error("backfill not reported while the cost import is failing")
+	}
 	fake.mu.Lock()
 	delete(fake.units, testCostID)
 	fake.mu.Unlock()
@@ -2301,6 +2304,9 @@ func TestCycleKeepsBackfillCountAcrossFailedImport(t *testing.T) {
 	defer cache.RUnlock()
 	if cache.backfilledHours != 0 || cache.mtdStale {
 		t.Errorf("backfilledHours = %d, mtdStale = %v, want 0 and false", cache.backfilledHours, cache.mtdStale)
+	}
+	if cache.pendingBackfilled != 0 {
+		t.Errorf("pendingBackfilled = %d, want 0", cache.pendingBackfilled)
 	}
 }
 
@@ -2412,4 +2418,34 @@ func TestImportCostDoesNotPriceEarlierMonths(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSums(t, fake, testCostID, map[time.Time]float64{dec: 1.08002302})
+}
+
+// A device hour missing at the start of a month is priced from the recorded
+// house charge only while that charge matches today's prices. Recorded under a
+// smaller service charge, subtracting today's would go negative.
+func TestImportDeviceCostMonthFirstAfterPriceChange(t *testing.T) {
+	d0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	const id = "idaho_power:homelab_rack_cost"
+	for name, raised := range map[string]bool{"same prices": false, "service charge raised": true} {
+		t.Run(name, func(t *testing.T) {
+			fake, srv := newFakeHA("tok")
+			defer srv.Close()
+			h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+			// 1 kWh plus the service charge: 0.108002302 + 15.3525.
+			seed(fake, defaultStatisticID, "kWh", map[time.Time]float64{d0: 1})
+			seed(fake, testCostID, "USD", map[time.Time]float64{d0: 15.460502302})
+			seed(fake, "sensor.rack_energy", "kWh", map[time.Time]float64{d0: 2})
+			want := map[time.Time]float64{d0: 0.216004604}
+			if raised {
+				old := monthlyServiceCharge
+				monthlyServiceCharge = 20
+				t.Cleanup(func() { monthlyServiceCharge = old })
+				want = map[time.Time]float64{}
+			}
+			if _, err := h.Import(context.Background(), &Usage{Readings: hours(d0, 1), Timezone: "UTC"}); err != nil {
+				t.Fatal(err)
+			}
+			checkSums(t, fake, id, want)
+		})
+	}
 }

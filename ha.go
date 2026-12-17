@@ -826,10 +826,13 @@ func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, loc *time
 		}
 		old, ok := have[s]
 		_, changed := repriced[s]
-		// A stored hour can't be re-derived when the house used nothing, and its
-		// month's first hour includes a service charge that may since have
-		// changed, so leave both unless the house was just re-priced there.
-		if ok && !changed && (hr.MonthFirst || hr.KWh <= 0) {
+		// Unless the house was just re-priced here, a stored hour can't be
+		// re-derived when the house used nothing or on the month's first hour.
+		// A missing first hour is priced only if its recorded charge still
+		// matches today's prices: after a price change the service charge in it
+		// is unknown, and subtracting today's could even go negative.
+		if !changed && (ok && (hr.MonthFirst || hr.KWh <= 0) ||
+			hr.MonthFirst && math.Abs(charge-hr.charge()) > 1e-6) {
 			continue
 		}
 		rate := hr.Rate
