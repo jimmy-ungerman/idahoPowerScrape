@@ -237,6 +237,7 @@ func resetCache(t *testing.T) {
 		cache.data, cache.err, cache.updatedAt = nil, "", time.Time{}
 		cache.importErr, cache.importedAt = "", time.Time{}
 		cache.backfilledHours = 0
+		cache.mtdKWh, cache.mtdMonth, cache.mtdAt = 0, "", time.Time{}
 	}
 	clear()
 	t.Cleanup(clear)

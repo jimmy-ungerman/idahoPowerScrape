@@ -897,9 +897,20 @@ func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Locat
 		log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), h.costID, sum)
 	}
 
+	// Device reconciliation derives each device's expected cost from the rates
+	// the house cost statistic actually charged, so read those stored sums once
+	// for all devices. Only needed when no whole-house boundary was already
+	// found: a device re-priced from the house's boundary needs no repair.
+	var houseSums map[int64]float64
+	if deviceBf.first.IsZero() && len(h.devices) > 0 {
+		houseSums, err = hc.statSums(ctx, h.costID, first.Add(-deviceCostSlack))
+		if err != nil {
+			return fmt.Errorf("read existing %s statistics: %w", h.costID, err)
+		}
+	}
 	var errs []error
 	for _, d := range h.devices {
-		if err := h.importDeviceCost(ctx, hc, d, hours, first, deviceBf); err != nil {
+		if err := h.importDeviceCost(ctx, hc, d, hours, first, deviceBf, houseSums); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", d.name, err))
 		}
 	}
@@ -974,12 +985,63 @@ func (h *haImporter) repriceCost(ctx context.Context, hc *haConn, loc *time.Loca
 // hour. A device can be idle (an EV charger) for a long time.
 const deviceCostSlack = 31 * 24 * time.Hour
 
+// reconcileDeviceCost returns the earliest hour at which a device's stored
+// cost statistic disagrees with the data it should reflect, or the zero time
+// when it is consistent. It compares each pair of consecutive stored rows:
+// the stored growth must equal the device's energy times the rate the house
+// cost statistic actually charged for every hour in between. Deriving the
+// rate from the stored house cost -- not the current pricing tables -- means
+// a rate change does not look like staleness: both statistics age together.
+// A mismatch means a re-pricing never landed (a failed device commit after
+// the house commit, or energy recovered after the cost passed the hour), so
+// the caller re-prices from the hour after the last consistent row.
+//
+// Spans are skipped when any hour in them cannot be priced from stored data
+// (no house cost row, an idle house hour, the month's first hour whose
+// stored charge includes the service charge): a missed repair is better than
+// a false one that rewrites history.
+func (h *haImporter) reconcileDeviceCost(hours []houseHour, changes map[int64]float64, lastStart time.Time, deviceSums, houseSums map[int64]float64) time.Time {
+	byStart := make(map[int64]houseHour, len(hours))
+	for _, hr := range hours {
+		byStart[hr.Start.UnixMilli()] = hr
+	}
+	var starts []int64
+	for s := range deviceSums {
+		if s <= lastStart.UnixMilli() {
+			starts = append(starts, s)
+		}
+	}
+	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
+	for i := 0; i+1 < len(starts); i++ {
+		h1, h2 := starts[i], starts[i+1]
+		expected := 0.0
+		ok := true
+		for t := h1 + 3600000; t <= h2; t += 3600000 {
+			hr, hasHour := byStart[t]
+			cost, hasCost := houseSums[t]
+			prev, hasPrev := houseSums[t-3600000]
+			if !hasHour || !hasCost || !hasPrev || hr.KWh <= 0 || hr.MonthFirst {
+				ok = false
+				break
+			}
+			expected += changes[t] * ((cost - prev) / hr.KWh)
+		}
+		if !ok {
+			continue
+		}
+		if stored := deviceSums[h2] - deviceSums[h1]; math.Abs(stored-expected) > 1e-6 {
+			return time.UnixMilli(h1 + 3600000).UTC()
+		}
+	}
+	return time.Time{}
+}
+
 // importDeviceCost prices a device's hourly kWh at the house's blended rate
 // for the same hour, so a device costs more once the house reaches a higher
 // tier. When a consumption hour was backfilled, the house's rate for that hour
 // and every later hour changes, so the device's cost rows from the backfilled
 // hour onward are re-priced and rewritten.
-func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, d deviceCost, hours []houseHour, first time.Time, bf backfill) error {
+func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, d deviceCost, hours []houseHour, first time.Time, bf backfill, houseSums map[int64]float64) error {
 	_, lastStart, baseSum, err := h.costBase(ctx, hc, d.costID, first, deviceCostSlack)
 	if err != nil {
 		return err
@@ -1006,6 +1068,21 @@ func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, d deviceC
 		log.Printf("home assistant: no energy data for %s yet; skipping %s", d.name, d.costID)
 		return nil
 	}
+	costSums, err := hc.statSums(ctx, d.costID, first.Add(-deviceCostSlack))
+	if err != nil {
+		return fmt.Errorf("read existing %s statistics: %w", d.costID, err)
+	}
+	if bf.first.IsZero() && !lastStart.IsZero() {
+		// The house cost can be in sync while this device's statistic is not:
+		// a device commit that failed after the house commit landed, or energy
+		// recovered after the cost passed the hour, leaves rows the append
+		// branch below would skip. Re-price from the earliest inconsistent
+		// hour instead.
+		if boundary := h.reconcileDeviceCost(hours, changes, lastStart, costSums, houseSums); !boundary.IsZero() {
+			log.Printf("home assistant: %s cost statistic is stale; re-pricing from %s", d.name, boundary.Format(time.RFC3339))
+			bf = backfill{first: boundary}
+		}
+	}
 	var stats []importStat
 	var sum float64
 	if bf.first.IsZero() || lastStart.Before(bf.first) {
@@ -1029,10 +1106,6 @@ func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, d deviceC
 		// This device's cost statistic has rows at or after the backfill: the
 		// house's tier moved, so re-price every hour from the backfill and
 		// rewrite those rows with the new running total.
-		costSums, err := hc.statSums(ctx, d.costID, first.Add(-deviceCostSlack))
-		if err != nil {
-			return fmt.Errorf("read existing %s statistics: %w", d.costID, err)
-		}
 		var aerr error
 		sum, aerr = hc.anchorSum(ctx, d.costID, costSums, bf.first.Add(-time.Hour))
 		if aerr != nil {

@@ -38,7 +38,8 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 - `GET /usage` — `readings` (hourly kWh, UTC start times), `daily` totals, `total_kwh` for the
   window, `month_to_date_kwh` and `month_to_date_month` (the kWh Home Assistant stores for the
   current calendar month, so something else can tell which tier the month is in; ignore it when the
-  month is not the current one), `data_through`, `timezone`, `updated_at`, `stale`, and `ha_imported_at` / `ha_import_error` / `ha_backfilled_hours`
+  month is not the current one, and note a failed month-to-date read keeps the previous value rather
+  than failing the import), `data_through`, `timezone`, `updated_at`, `stale`, and `ha_imported_at` / `ha_import_error` / `ha_backfilled_hours`
   when the Home Assistant import is enabled. Requires `Authorization: Bearer <API_TOKEN>`.
 - `GET /health` — liveness; unauthenticated.
 - `GET /metrics` — Prometheus gauges: `idahopowerscrape_scrape_ok`, `idahopowerscrape_import_ok`, and

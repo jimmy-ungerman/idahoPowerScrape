@@ -552,6 +552,67 @@ func TestCyclePublishesBackfilledHours(t *testing.T) {
 	}
 }
 
+// TestCyclePublishesBackfillWhenMonthToDateFails proves a month-to-date read
+// failure does not hide the import result. The import backfills one hour, then
+// MonthToDate's query fails; the cycle must still succeed, publish the
+// backfill count (the alert operators watch), and keep the previous
+// month-to-date rather than failing the whole cycle and losing the count.
+func TestCyclePublishesBackfillWhenMonthToDateFails(t *testing.T) {
+	resetCache(t)
+	t.Setenv("API_TOKEN", "secret")
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newTestImporter(t, srv, "tok")
+	ctx := context.Background()
+	// Derived from the real clock so the test holds in any month: the 10th is
+	// always at least 48h after the month start, so the import's first-48h
+	// queries stay healthy while the month-to-date query (from the 1st) fails.
+	now := time.Now()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	t0 := monthStart.AddDate(0, 0, 9) // the 10th, 00:00 UTC
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+
+	// Home Assistant has the 10th 00:00 and 02:00; 01:00 was never published.
+	fake.set(defaultStatisticID, t0, 1)
+	fake.set(defaultStatisticID, t2, 3)
+	// MonthToDate queries from the month start; the import's queries start at
+	// first-48h (the 8th). Failing queries before the 2nd fails only mtd.
+	fake.failBefore = monthStart.Add(2 * time.Hour)
+
+	// Seed a previous month-to-date so "kept" is distinguishable from "cleared".
+	cache.Lock()
+	cache.mtdKWh = 123.4
+	cache.mtdMonth = monthStart.Format("2006-01")
+	cache.mtdAt = now.Add(-time.Hour)
+	cache.Unlock()
+
+	scrape := func() (*Usage, error) {
+		return &Usage{Readings: []Reading{{Start: t0, KWh: 1}, {Start: t1, KWh: 2}, {Start: t2, KWh: 1}}, Timezone: "UTC"}, nil
+	}
+	if !cycle(ctx, scrape, h) {
+		t.Fatal("cycle failed; a month-to-date read failure must not fail the cycle")
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/usage", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	usageHandler(rec, req)
+	var body map[string]any
+	json.NewDecoder(rec.Body).Decode(&body)
+	if v, ok := body["ha_backfilled_hours"]; !ok || v != 1.0 {
+		t.Errorf("ha_backfilled_hours in /usage = %v (present=%v), want 1 (the backfill must survive the mtd failure)", v, ok)
+	}
+	cache.RLock()
+	defer cache.RUnlock()
+	if cache.importErr != "" {
+		t.Errorf("importErr = %q, want empty (the import succeeded)", cache.importErr)
+	}
+	if cache.mtdKWh != 123.4 || cache.mtdMonth != monthStart.Format("2006-01") || !cache.mtdAt.Equal(now.Add(-time.Hour)) {
+		t.Errorf("month-to-date = %v %q at %v, want the previous value kept (123.4 %q at %v)",
+			cache.mtdKWh, cache.mtdMonth, cache.mtdAt, monthStart.Format("2006-01"), now.Add(-time.Hour))
+	}
+}
+
 // rawWAServer starts a websocket server that accepts a connection and runs fn on
 // it. Unlike fakeHA it performs no authentication, so tests can drive connect()'s
 // greeting and auth-reply error paths and call()'s failure modes.
@@ -1766,6 +1827,284 @@ func TestImportDeviceCostRepairsAfterInterruptedReprice(t *testing.T) {
 	}
 	if !near(cost[t2.UnixMilli()], 0.33164170425) {
 		t.Errorf("12:00 device cost = %v, want 0.33164170425", cost[t2.UnixMilli()])
+	}
+}
+
+// TestImportDeviceCostReconcilesStaleRows proves a device cost statistic is
+// repaired even when the house cost is in sync: the retry half of an
+// interrupted repricing where the house cost committed but the device commit
+// failed, leaving the device's rows past the backfilled hour at the old tier
+// prices. Consumption is complete and the house cost has no gap, so nothing
+// else would revisit those rows. Reconciliation derives each hour's rate from
+// the stored house cost -- (97.71105835-75.6016114)/200 = 0.11054723475 and
+// (109.0202751-97.71105835)/100 = 0.1130921675 -- and re-prices the rack from
+// 11:00: 0.108002302+0.11054723475 = 0.21854953675, then +0.1130921675 =
+// 0.33164170425.
+func TestImportDeviceCostReconcilesStaleRows(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	const deviceCostID = "idaho_power:homelab_rack_cost"
+
+	// Consumption is complete and the house cost is in sync with it.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 900)
+	fake.set(defaultStatisticID, t2, 1000)
+	fake.set("idaho_power:grid_cost", t0, 75.6016114)
+	fake.set("idaho_power:grid_cost", t1, 97.71105835)
+	fake.set("idaho_power:grid_cost", t2, 109.0202751)
+	fake.units["idaho_power:grid_cost"] = "USD"
+	// The rack's cost rows from 11:00 are stale (a commit that failed after
+	// the house commit landed); the rack's energy has all three hours.
+	fake.set(deviceCostID, t0, 0.108002302)
+	fake.set(deviceCostID, t1, 999)
+	fake.set(deviceCostID, t2, 999)
+	fake.units[deviceCostID] = "USD"
+	fake.set("sensor.rack_energy", t0, 1)
+	fake.set("sensor.rack_energy", t1, 2)
+	fake.set("sensor.rack_energy", t2, 3)
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0 (consumption already committed)", n)
+	}
+
+	// The house cost is untouched; the rack is re-priced from 11:00.
+	house := fake.stats["idaho_power:grid_cost"]
+	if !near(house[t1.UnixMilli()], 97.71105835) || !near(house[t2.UnixMilli()], 109.0202751) {
+		t.Errorf("house cost = %v, want 97.71105835/109.0202751 (untouched)", house)
+	}
+	cost := fake.stats[deviceCostID]
+	if !near(cost[t0.UnixMilli()], 0.108002302) {
+		t.Errorf("10:00 device cost = %v, want 0.108002302 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 0.21854953675) {
+		t.Errorf("11:00 device cost = %v, want 0.21854953675 (reconciled from the stored house rates)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 0.33164170425) {
+		t.Errorf("12:00 device cost = %v, want 0.33164170425", cost[t2.UnixMilli()])
+	}
+}
+
+// TestImportDeviceCostInSyncIsNotRewritten proves reconciliation does not fire
+// on a healthy device: with consumption and the house cost complete and the
+// rack's cost rows already matching the stored house rates, every span's stored
+// growth equals the expected growth, so no boundary is found and the append
+// branch has nothing after the rack's last row. The rack's rows must come back
+// byte-identical -- a false positive here would rewrite correct history.
+func TestImportDeviceCostInSyncIsNotRewritten(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+	const deviceCostID = "idaho_power:homelab_rack_cost"
+
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 900)
+	fake.set(defaultStatisticID, t2, 1000)
+	fake.set("idaho_power:grid_cost", t0, 75.6016114)
+	fake.set("idaho_power:grid_cost", t1, 97.71105835)
+	fake.set("idaho_power:grid_cost", t2, 109.0202751)
+	fake.units["idaho_power:grid_cost"] = "USD"
+	// The rack's cost rows already match the stored house rates: 11:00 =
+	// 0.108002302+0.11054723475, 12:00 = +0.1130921675.
+	fake.set(deviceCostID, t0, 0.108002302)
+	fake.set(deviceCostID, t1, 0.21854953675)
+	fake.set(deviceCostID, t2, 0.33164170425)
+	fake.units[deviceCostID] = "USD"
+	fake.set("sensor.rack_energy", t0, 1)
+	fake.set("sensor.rack_energy", t1, 2)
+	fake.set("sensor.rack_energy", t2, 3)
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0", n)
+	}
+	// Nothing may be committed: consumption, house cost and the rack are all in
+	// sync, so a rewrite (even of identical values) would mean reconciliation
+	// fired on a healthy device.
+	if fake.imports != 0 {
+		t.Errorf("imports = %d, want 0 (an in-sync device must not be rewritten)", fake.imports)
+	}
+	cost := fake.stats[deviceCostID]
+	if !near(cost[t0.UnixMilli()], 0.108002302) || !near(cost[t1.UnixMilli()], 0.21854953675) || !near(cost[t2.UnixMilli()], 0.33164170425) {
+		t.Errorf("device cost = %v, want 0.108002302/0.21854953675/0.33164170425 (unchanged)", cost)
+	}
+}
+
+// TestImportDeviceCostRateChangeIsNotStale proves reconciliation derives the
+// rate from the STORED house cost, not the current pricing table. The stored
+// house cost here (80.0 -> 100.0 over 200 kWh) charges (100-80)/200 = 0.10
+// $/kWh at 11:00 -- deliberately NOT what the current table charges
+// (energyCost(Dec,700,200)/200 = 22.10944695/200 = 0.11054723475), as after a
+// rate change the stored rows age at the old rate. The rack draws 2 kWh at
+// 11:00 and its cost rows 0.5 -> 0.7 match the stored rate (0.5 + 2*0.10 =
+// 0.7), so the device is healthy and must not be re-priced. Deriving the rate
+// from the current table would expect 2*0.11054723475 = 0.2210944695 != 0.2 and
+// rewrite correct history; dropping the device-energy factor would compare the
+// growth against a bare rate (0.10 != 0.2) and also rewrite. Both must leave
+// imports at 0.
+func TestImportDeviceCostRateChangeIsNotStale(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+	const deviceCostID = "idaho_power:homelab_rack_cost"
+
+	// Consumption is complete; the house cost is stored at the OLD rate.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 900)
+	fake.set("idaho_power:grid_cost", t0, 80.0)
+	fake.set("idaho_power:grid_cost", t1, 100.0)
+	fake.units["idaho_power:grid_cost"] = "USD"
+	// The rack draws 1 kWh by 10:00 and 2 more by 11:00; its cost rows match
+	// the stored 0.10 $/kWh rate.
+	fake.set("sensor.rack_energy", t0, 1)
+	fake.set("sensor.rack_energy", t1, 3)
+	fake.set(deviceCostID, t0, 0.5)
+	fake.set(deviceCostID, t1, 0.7)
+	fake.units[deviceCostID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0", n)
+	}
+	if fake.imports != 0 {
+		t.Errorf("imports = %d, want 0 (a rate change must not look like staleness)", fake.imports)
+	}
+	cost := fake.stats[deviceCostID]
+	if !near(cost[t0.UnixMilli()], 0.5) || !near(cost[t1.UnixMilli()], 0.7) {
+		t.Errorf("device cost = %v, want 0.5/0.7 (unchanged)", cost)
+	}
+}
+
+// TestImportDeviceCostMonthFirstIsNotStale proves reconciliation skips the
+// month's first hour, whose stored house charge includes the service charge.
+// The house cost goes 10.0 (Nov 30 23:00) -> 36.1527302 (Dec 1 00:00) ->
+// 46.9529604 (Dec 1 01:00); the Dec 1 00:00 jump is 10.8002302 of energy plus
+// the 15*1.0235 = 15.3525 service charge. Device costs never carry the service
+// charge, so the rack's rows (0.5 -> 0.608002302 -> 0.716004604 at 1 kWh/hour)
+// are priced at the service-charge-free 10.8002302/100 = 0.108002302 and are
+// healthy. Without the month-first skip the span rate would be
+// (36.1527302-10.0)/100 = 0.261527302, the rack would look stale, and it would
+// be re-priced -- to identical values here, so only imports == 0 catches it.
+func TestImportDeviceCostMonthFirstIsNotStale(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	ctx := context.Background()
+	nov := time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC)
+	dec0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	dec1 := dec0.Add(time.Hour)
+	const deviceCostID = "idaho_power:homelab_rack_cost"
+
+	// Consumption is complete for the two December hours; the house cost
+	// carries the service charge on Dec 1 00:00.
+	fake.set(defaultStatisticID, dec0, 100)
+	fake.set(defaultStatisticID, dec1, 200)
+	fake.set("idaho_power:grid_cost", nov, 10.0)
+	fake.set("idaho_power:grid_cost", dec0, 36.1527302)
+	fake.set("idaho_power:grid_cost", dec1, 46.9529604)
+	fake.units["idaho_power:grid_cost"] = "USD"
+	// The rack draws 1 kWh/hour; its cost rows match the service-charge-free
+	// rate 0.108002302.
+	fake.set("sensor.rack_energy", nov, 1)
+	fake.set("sensor.rack_energy", dec0, 2)
+	fake.set("sensor.rack_energy", dec1, 3)
+	fake.set(deviceCostID, nov, 0.5)
+	fake.set(deviceCostID, dec0, 0.608002302)
+	fake.set(deviceCostID, dec1, 0.716004604)
+	fake.units[deviceCostID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: dec0, KWh: 100}, {Start: dec1, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0", n)
+	}
+	if fake.imports != 0 {
+		t.Errorf("imports = %d, want 0 (the service charge must not look like staleness)", fake.imports)
+	}
+	cost := fake.stats[deviceCostID]
+	if !near(cost[nov.UnixMilli()], 0.5) || !near(cost[dec0.UnixMilli()], 0.608002302) || !near(cost[dec1.UnixMilli()], 0.716004604) {
+		t.Errorf("device cost = %v, want 0.5/0.608002302/0.716004604 (unchanged)", cost)
+	}
+}
+
+// TestImportDeviceCostHouseGapIsNotStale proves reconciliation skips a span
+// when the house cost has no row for an hour in it. The rack's cost rows are
+// 0.5 (Dec 5 00:00) and 0.7 (Dec 5 03:00); consumption has every hour
+// 00:00-03:00, but the house cost has only Nov 30 23:00 (10.0) and Dec 5 03:00
+// (60.0) -- a gap at 00:00-02:00. A missing house row must not read as 0: the
+// hour after the gap would price at (60-0)/100 = 0.6, the whole stored total
+// over one hour, and the rack would look stale (expected 0+0+0.6 = 0.6 vs
+// stored 0.2) and be re-priced. The scrape carries only 03:00 so the house
+// cost's own gap does not trigger a house re-price first; the consumption
+// statistic still has every hour so the span is compared hour by hour and the
+// missing-house-row guard is what skips it. imports must stay 0.
+func TestImportDeviceCostHouseGapIsNotStale(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	h := newDeviceImporter(t, srv, "sensor.rack_energy=homelab_rack")
+	ctx := context.Background()
+	d0 := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	d1, d2, d3 := d0.Add(time.Hour), d0.Add(2*time.Hour), d0.Add(3*time.Hour)
+	prev := time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC)
+	const deviceCostID = "idaho_power:homelab_rack_cost"
+
+	// Consumption has every hour 00:00-03:00; the house cost has a gap there.
+	fake.set(defaultStatisticID, d0, 100)
+	fake.set(defaultStatisticID, d1, 200)
+	fake.set(defaultStatisticID, d2, 300)
+	fake.set(defaultStatisticID, d3, 400)
+	fake.set("idaho_power:grid_cost", prev, 10.0)
+	fake.set("idaho_power:grid_cost", d3, 60.0)
+	fake.units["idaho_power:grid_cost"] = "USD"
+	// The rack draws 1 kWh/hour; its cost has rows only at 00:00 and 03:00.
+	fake.set("sensor.rack_energy", d0, 1)
+	fake.set("sensor.rack_energy", d1, 2)
+	fake.set("sensor.rack_energy", d2, 3)
+	fake.set("sensor.rack_energy", d3, 4)
+	fake.set(deviceCostID, d0, 0.5)
+	fake.set(deviceCostID, d3, 0.7)
+	fake.units[deviceCostID] = "USD"
+
+	// Only 03:00 is fetched, so the house cost's gap is not repaired this run.
+	u := &Usage{Readings: []Reading{{Start: d3, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0", n)
+	}
+	if fake.imports != 0 {
+		t.Errorf("imports = %d, want 0 (a house-cost gap must skip the span, not re-price)", fake.imports)
+	}
+	cost := fake.stats[deviceCostID]
+	if !near(cost[d0.UnixMilli()], 0.5) || !near(cost[d3.UnixMilli()], 0.7) {
+		t.Errorf("device cost = %v, want 0.5/0.7 (unchanged)", cost)
 	}
 }
 

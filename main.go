@@ -138,8 +138,9 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 	backfilled, err := importer.Import(ictx, u)
 	var mtd float64
 	var mtdMonth string
+	var mtdErr error
 	if err == nil {
-		mtd, mtdMonth, err = importer.MonthToDate(ictx, u, time.Now())
+		mtd, mtdMonth, mtdErr = importer.MonthToDate(ictx, u, time.Now())
 	}
 
 	cache.Lock()
@@ -151,7 +152,15 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 	}
 	cache.importErr = ""
 	cache.importedAt = time.Now().UTC()
-	cache.mtdKWh, cache.mtdMonth, cache.mtdAt = mtd, mtdMonth, cache.importedAt
+	// A month-to-date read failure must not hide the import result: the hours
+	// landed and the backfill count is the alert this service adds, so publish
+	// it anyway and keep the previous month-to-date (its timestamp shows it is
+	// stale) until the next poll refreshes it.
+	if mtdErr != nil {
+		log.Printf("home assistant month-to-date read failed: %v", mtdErr)
+	} else {
+		cache.mtdKWh, cache.mtdMonth, cache.mtdAt = mtd, mtdMonth, cache.importedAt
+	}
 	cache.backfilledHours = backfilled
 	return true
 }

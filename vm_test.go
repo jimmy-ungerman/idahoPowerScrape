@@ -325,6 +325,72 @@ func TestImportDeviceCostRepricesHourVMNoLongerSamples(t *testing.T) {
 	}
 }
 
+// TestImportDeviceCostReconcilesRecoveredEnergyHour proves a device cost
+// statistic is repaired when VictoriaMetrics recovers an energy hour the cost
+// statistic has already passed (P1-5). The rack's energy has 10:00, 11:00 and
+// 12:00 (VM recovered 11:00 after the cost passed it), but the rack's cost has
+// only 10:00 and a stale 12:00 priced as if 11:00 were zero. Consumption and
+// the house cost are complete and in sync, so nothing else revisits the rack.
+// Reconciliation compares the stored growth (0.216004604-0.108002302 =
+// 0.108002302) against the energy at the stored house rates (0.11054723475 +
+// 0.1130921675 = 0.22363940225), finds the mismatch, and re-prices from 11:00:
+// 0.108002302+0.11054723475 = 0.21854953675, then +0.1130921675 =
+// 0.33164170425.
+func TestImportDeviceCostReconcilesRecoveredEnergyHour(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	vm, vmSrv := newFakeVM()
+	defer vmSrv.Close()
+	h := newCostImporter(t, srv)
+	setupVMDevice(t, h, vmSrv.URL)
+	d := h.devices[0]
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Hour), t0.Add(2*time.Hour)
+
+	// Consumption and the house cost are complete and in sync.
+	fake.set(defaultStatisticID, t0, 700)
+	fake.set(defaultStatisticID, t1, 900)
+	fake.set(defaultStatisticID, t2, 1000)
+	fake.set("idaho_power:grid_cost", t0, 75.6016114)
+	fake.set("idaho_power:grid_cost", t1, 97.71105835)
+	fake.set("idaho_power:grid_cost", t2, 109.0202751)
+	fake.units["idaho_power:grid_cost"] = "USD"
+
+	// The rack's energy has all three hours (VM recovered 11:00); the cost has
+	// only 10:00 and a stale 12:00 priced as if 11:00 were zero.
+	fake.set(d.energyID, t0, 1)
+	fake.set(d.energyID, t1, 2)
+	fake.set(d.energyID, t2, 3)
+	vm.kwh[t0.Unix()] = 1
+	vm.kwh[t1.Unix()] = 1
+	vm.kwh[t2.Unix()] = 1
+	h.now = func() time.Time { return t2.Add(time.Hour) } // last complete hour is 12:00
+	fake.set(d.costID, t0, 0.108002302)
+	fake.set(d.costID, t2, 0.216004604) // stale: 11:00 missing, priced at tier 1
+	fake.units[d.costID] = "USD"
+
+	u := &Usage{Readings: []Reading{{Start: t0, KWh: 700}, {Start: t1, KWh: 200}, {Start: t2, KWh: 100}}, Timezone: "UTC"}
+	n, err := h.Import(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("backfilled = %d, want 0 (consumption already committed)", n)
+	}
+
+	cost := fake.stats[d.costID]
+	if !near(cost[t0.UnixMilli()], 0.108002302) {
+		t.Errorf("10:00 device cost = %v, want 0.108002302 (unchanged)", cost[t0.UnixMilli()])
+	}
+	if !near(cost[t1.UnixMilli()], 0.21854953675) {
+		t.Errorf("11:00 device cost = %v, want 0.21854953675 (recovered hour now priced)", cost[t1.UnixMilli()])
+	}
+	if !near(cost[t2.UnixMilli()], 0.33164170425) {
+		t.Errorf("12:00 device cost = %v, want 0.33164170425", cost[t2.UnixMilli()])
+	}
+}
+
 func TestVMHourlyKWh(t *testing.T) {
 	vm, srv := newFakeVM()
 	defer srv.Close()
