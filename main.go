@@ -41,11 +41,19 @@ var cache struct {
 	// importedAt is when the last import succeeded.
 	importedAt time.Time
 
+	// backfilledHours is how many hours the last successful import backfilled:
+	// hours the utility published late that Home Assistant had no row for.
+	backfilledHours int
+	// pendingBackfilled holds hours backfilled by cycles that then failed.
+	pendingBackfilled int
+
 	// mtdKWh is the kWh stored in Home Assistant for mtdMonth ("2006-01") as of
 	// mtdAt. Unset until the first successful import.
 	mtdKWh   float64
 	mtdMonth string
 	mtdAt    time.Time
+	// mtdStale is set when the latest month-to-date read failed.
+	mtdStale bool
 }
 
 func listenPort() string {
@@ -131,23 +139,38 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 
 	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	err := importer.Import(ictx, u)
+	backfilled, err := importer.Import(ictx, u)
 	var mtd float64
 	var mtdMonth string
+	var mtdErr error
 	if err == nil {
-		mtd, mtdMonth, err = importer.MonthToDate(ictx, u, time.Now())
+		mtd, mtdMonth, mtdErr = importer.MonthToDate(ictx, u, time.Now())
 	}
 
 	cache.Lock()
 	defer cache.Unlock()
+	// Hours backfilled by an import that later failed are already stored, so the
+	// retry won't count them again: hold them until a cycle succeeds.
+	cache.pendingBackfilled += backfilled
 	if err != nil {
 		cache.importErr = err.Error()
+		// The import may have stored hours before failing, so the month total
+		// can't be trusted until it is read again.
+		cache.mtdStale = true
 		log.Printf("home assistant import failed: %v", err)
 		return false
 	}
 	cache.importErr = ""
 	cache.importedAt = time.Now().UTC()
-	cache.mtdKWh, cache.mtdMonth, cache.mtdAt = mtd, mtdMonth, cache.importedAt
+	cache.backfilledHours, cache.pendingBackfilled = cache.pendingBackfilled, 0
+	// A month-to-date read failure doesn't fail the import: keep the previous
+	// total and flag it as stale until a later poll refreshes it.
+	cache.mtdStale = mtdErr != nil
+	if mtdErr != nil {
+		log.Printf("home assistant month-to-date read failed: %v", mtdErr)
+	} else {
+		cache.mtdKWh, cache.mtdMonth, cache.mtdAt = mtd, mtdMonth, cache.importedAt
+	}
 	return true
 }
 
@@ -226,12 +249,17 @@ func usageHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !cache.importedAt.IsZero() {
 		body["ha_imported_at"] = cache.importedAt
+		// Hours the last successful import backfilled: published late by the
+		// utility, with no Home Assistant row until now.
+		body["ha_backfilled_hours"] = cache.backfilledHours
 	}
 	if cache.mtdMonth != "" {
 		// Where the month's tier stands, as stored in Home Assistant. Consumers
 		// must ignore it once month_to_date_month is not the current month.
 		body["month_to_date_kwh"] = cache.mtdKWh
 		body["month_to_date_month"] = cache.mtdMonth
+		// True when the latest read failed and the total is from an earlier one.
+		body["month_to_date_stale"] = cache.mtdStale
 	}
 	json.NewEncoder(w).Encode(body)
 }

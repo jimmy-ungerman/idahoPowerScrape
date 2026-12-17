@@ -197,6 +197,17 @@ func TestReadingsFromData(t *testing.T) {
 		t.Errorf("readings = %+v", rs)
 	}
 
+	// A day Idaho Power has not published returns NoConsumption with no
+	// intervals and no series. It must parse to zero readings, not an error:
+	// that empty day is the gap a later backfill has to fill.
+	var empty dataResponse
+	if err := json.Unmarshal([]byte(`{"NoConsumption":true,"IntervalLayout":{"ChartIntervals":[]},"AlignedSeriesData":{},"Uom":"kwh"}`), &empty); err != nil {
+		t.Fatal(err)
+	}
+	if rs, err := readingsFromData(&empty); err != nil || len(rs) != 0 {
+		t.Errorf("unpublished day = %+v, %v, want zero readings and no error", rs, err)
+	}
+
 	d.Uom = "therms"
 	if _, err := readingsFromData(&d); err == nil {
 		t.Error("expected error for non-kWh unit")
@@ -225,6 +236,8 @@ func resetCache(t *testing.T) {
 		defer cache.Unlock()
 		cache.data, cache.err, cache.updatedAt = nil, "", time.Time{}
 		cache.importErr, cache.importedAt = "", time.Time{}
+		cache.backfilledHours, cache.pendingBackfilled, cache.mtdStale = 0, 0, false
+		cache.mtdKWh, cache.mtdMonth, cache.mtdAt = 0, "", time.Time{}
 	}
 	clear()
 	t.Cleanup(clear)
