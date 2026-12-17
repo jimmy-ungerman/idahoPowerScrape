@@ -29,8 +29,8 @@ func TestMetrics(t *testing.T) {
 	if !strings.Contains(body, "idahopowerscrape_scrape_ok 0\n") {
 		t.Errorf("before first scrape:\n%s", body)
 	}
-	if !strings.Contains(body, "idahopowerscrape_backfilled_hours 0\n") {
-		t.Errorf("backfilled hours should default to 0:\n%s", body)
+	if !strings.Contains(body, "idahopowerscrape_backfill_detected 0\n") {
+		t.Errorf("backfill flag should default to 0:\n%s", body)
 	}
 
 	through := time.Date(2026, 12, 6, 7, 0, 0, 0, time.UTC)
@@ -45,10 +45,11 @@ func TestMetrics(t *testing.T) {
 	for _, want := range []string{
 		"idahopowerscrape_scrape_ok 1\n",
 		"idahopowerscrape_import_ok 1\n",
+		"idahopowerscrape_month_to_date_ok 1\n",
 		"idahopowerscrape_month_to_date_kwh{month=\"2026-12\"} 123.5\n",
 		"idahopowerscrape_last_scrape_success_timestamp_seconds 1000\n",
 		"idahopowerscrape_last_import_success_timestamp_seconds 2000\n",
-		"idahopowerscrape_backfilled_hours 24\n",
+		"idahopowerscrape_backfill_detected 1\n",
 		fmt.Sprintf("idahopowerscrape_data_through_timestamp_seconds %g\n", float64(through.Unix())),
 	} {
 		if !strings.Contains(body, want) {

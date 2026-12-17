@@ -16,7 +16,8 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 	importOK := cache.importErr == ""
 	updatedAt, importedAt := cache.updatedAt, cache.importedAt
 	mtd, mtdMonth := cache.mtdKWh, cache.mtdMonth
-	backfilled := cache.backfilledHours
+	backfilled := cache.backfilledHours > 0
+	mtdOK := !cache.mtdStale
 	var dataThrough time.Time
 	if cache.data != nil {
 		dataThrough = cache.data.DataThrough
@@ -44,7 +45,8 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 	gauge("idahopowerscrape_last_scrape_success_timestamp_seconds", "Unix time of the last successful scrape, 0 if none yet.", ts(updatedAt))
 	gauge("idahopowerscrape_last_import_success_timestamp_seconds", "Unix time of the last successful Home Assistant import, 0 if none yet.", ts(importedAt))
 	gauge("idahopowerscrape_data_through_timestamp_seconds", "Unix time the newest published meter hour ends, 0 if none yet.", ts(dataThrough))
-	gauge("idahopowerscrape_backfilled_hours", "Hours the last successful Home Assistant import backfilled: published late by the utility, with no stored row until now. 0 if the last import backfilled none.", float64(backfilled))
+	gauge("idahopowerscrape_backfill_detected", "1 if the last successful Home Assistant import filled in hours the utility published late, otherwise 0.", flag(backfilled))
+	gauge("idahopowerscrape_month_to_date_ok", "0 if the latest month-to-date read failed and the month total is from an earlier import, otherwise 1.", flag(mtdOK))
 
 	if mtdMonth != "" {
 		fmt.Fprintf(&b, "# HELP idahopowerscrape_month_to_date_kwh kWh used so far in the month, as stored in Home Assistant.\n# TYPE idahopowerscrape_month_to_date_kwh gauge\nidahopowerscrape_month_to_date_kwh{month=%q} %g\n", mtdMonth, mtd)

@@ -44,12 +44,16 @@ var cache struct {
 	// backfilledHours is how many hours the last successful import backfilled:
 	// hours the utility published late that Home Assistant had no row for.
 	backfilledHours int
+	// pendingBackfilled holds hours backfilled by cycles that then failed.
+	pendingBackfilled int
 
 	// mtdKWh is the kWh stored in Home Assistant for mtdMonth ("2006-01") as of
 	// mtdAt. Unset until the first successful import.
 	mtdKWh   float64
 	mtdMonth string
 	mtdAt    time.Time
+	// mtdStale is set when the latest month-to-date read failed.
+	mtdStale bool
 }
 
 func listenPort() string {
@@ -145,23 +149,28 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 
 	cache.Lock()
 	defer cache.Unlock()
+	// Hours backfilled by an import that later failed are already stored, so the
+	// retry won't count them again: hold them until a cycle succeeds.
+	cache.pendingBackfilled += backfilled
 	if err != nil {
 		cache.importErr = err.Error()
+		// The import may have stored hours before failing, so the month total
+		// can't be trusted until it is read again.
+		cache.mtdStale = true
 		log.Printf("home assistant import failed: %v", err)
 		return false
 	}
 	cache.importErr = ""
 	cache.importedAt = time.Now().UTC()
-	// A month-to-date read failure must not hide the import result: the hours
-	// landed and the backfill count is the alert this service adds, so publish
-	// it anyway and keep the previous month-to-date (its timestamp shows it is
-	// stale) until the next poll refreshes it.
+	cache.backfilledHours, cache.pendingBackfilled = cache.pendingBackfilled, 0
+	// A month-to-date read failure doesn't fail the import: keep the previous
+	// total and flag it as stale until a later poll refreshes it.
+	cache.mtdStale = mtdErr != nil
 	if mtdErr != nil {
 		log.Printf("home assistant month-to-date read failed: %v", mtdErr)
 	} else {
 		cache.mtdKWh, cache.mtdMonth, cache.mtdAt = mtd, mtdMonth, cache.importedAt
 	}
-	cache.backfilledHours = backfilled
 	return true
 }
 
@@ -249,6 +258,8 @@ func usageHandler(w http.ResponseWriter, r *http.Request) {
 		// must ignore it once month_to_date_month is not the current month.
 		body["month_to_date_kwh"] = cache.mtdKWh
 		body["month_to_date_month"] = cache.mtdMonth
+		// True when the latest read failed and the total is from an earlier one.
+		body["month_to_date_stale"] = cache.mtdStale
 	}
 	json.NewEncoder(w).Encode(body)
 }

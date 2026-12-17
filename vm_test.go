@@ -145,7 +145,7 @@ func TestImportVMEnergyBackfillsLateHour(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hc.close()
-	if _, err := h.importVMEnergy(ctx, hc, d, t0); err != nil {
+	if err := h.importVMEnergy(ctx, hc, d, t0, t0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -195,7 +195,7 @@ func TestImportVMEnergyBackfillsMultipleLateHours(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hc.close()
-	if _, err := h.importVMEnergy(ctx, hc, d, t0); err != nil {
+	if err := h.importVMEnergy(ctx, hc, d, t0, t0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -244,7 +244,7 @@ func TestImportVMEnergyBackfillImportsNewerHours(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hc.close()
-	if _, err := h.importVMEnergy(ctx, hc, d, t0); err != nil {
+	if err := h.importVMEnergy(ctx, hc, d, t0, t0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -337,6 +337,12 @@ func TestImportDeviceCostRepricesHourVMNoLongerSamples(t *testing.T) {
 // 0.108002302+0.11054723475 = 0.21854953675, then +0.1130921675 =
 // 0.33164170425.
 func TestImportDeviceCostReconcilesRecoveredEnergyHour(t *testing.T) {
+	// The energy hour may already be stored, or be recovered by this very run.
+	t.Run("energy already imported", func(t *testing.T) { testRecoveredEnergyHour(t, true) })
+	t.Run("recovered by this run", func(t *testing.T) { testRecoveredEnergyHour(t, false) })
+}
+
+func testRecoveredEnergyHour(t *testing.T, stored bool) {
 	fake, srv := newFakeHA("tok")
 	defer srv.Close()
 	vm, vmSrv := newFakeVM()
@@ -360,8 +366,12 @@ func TestImportDeviceCostReconcilesRecoveredEnergyHour(t *testing.T) {
 	// The rack's energy has all three hours (VM recovered 11:00); the cost has
 	// only 10:00 and a stale 12:00 priced as if 11:00 were zero.
 	fake.set(d.energyID, t0, 1)
-	fake.set(d.energyID, t1, 2)
-	fake.set(d.energyID, t2, 3)
+	if stored {
+		fake.set(d.energyID, t1, 2)
+		fake.set(d.energyID, t2, 3)
+	} else {
+		fake.set(d.energyID, t2, 2)
+	}
 	vm.kwh[t0.Unix()] = 1
 	vm.kwh[t1.Unix()] = 1
 	vm.kwh[t2.Unix()] = 1
@@ -379,6 +389,7 @@ func TestImportDeviceCostReconcilesRecoveredEnergyHour(t *testing.T) {
 		t.Errorf("backfilled = %d, want 0 (consumption already committed)", n)
 	}
 
+	checkSums(t, fake, d.energyID, map[time.Time]float64{t0: 1, t1: 2, t2: 3})
 	cost := fake.stats[d.costID]
 	if !near(cost[t0.UnixMilli()], 0.108002302) {
 		t.Errorf("10:00 device cost = %v, want 0.108002302 (unchanged)", cost[t0.UnixMilli()])
@@ -576,4 +587,79 @@ func TestHourlyKWhErrorPaths(t *testing.T) {
 			t.Errorf("err = %v", err)
 		}
 	})
+}
+
+// A VM energy series that fell behind before the window's month catches up.
+func TestImportVMEnergyCatchesUpFromEarlierMonth(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	vm, vmSrv := newFakeVM()
+	defer vmSrv.Close()
+	h := newCostImporter(t, srv)
+	setupVMDevice(t, h, vmSrv.URL)
+	d := h.devices[0]
+	n0 := time.Date(2026, 11, 30, 22, 0, 0, 0, time.UTC)
+	n1, d0 := n0.Add(time.Hour), n0.Add(2*time.Hour)
+	seed(fake, d.energyID, "kWh", map[time.Time]float64{n0: 1})
+	vm.kwh[n1.Unix()], vm.kwh[d0.Unix()] = 1, 1
+	h.now = func() time.Time { return d0.Add(time.Hour) }
+
+	hc, err := h.connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	if err := h.importVMEnergy(context.Background(), hc, d, n0.AddDate(0, -1, 0), d0); err != nil {
+		t.Fatal(err)
+	}
+	checkSums(t, fake, d.energyID, map[time.Time]float64{n0: 1, n1: 2, d0: 3})
+}
+
+// The hour still in progress has only part of its samples, and a stored hour is
+// never corrected, so it must not be imported.
+func TestImportVMEnergySkipsTheCurrentHour(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	vm, vmSrv := newFakeVM()
+	defer vmSrv.Close()
+	h := newCostImporter(t, srv)
+	setupVMDevice(t, h, vmSrv.URL)
+	d := h.devices[0]
+	t0 := time.Date(2026, 12, 11, 11, 0, 0, 0, time.UTC)
+	vm.kwh[t0.Unix()], vm.kwh[t0.Add(time.Hour).Unix()] = 1, 1
+	h.now = func() time.Time { return t0.Add(90 * time.Minute) }
+	hc, err := h.connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	if err := h.importVMEnergy(context.Background(), hc, d, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	checkSums(t, fake, d.energyID, map[time.Time]float64{t0: 1})
+}
+
+// A hole in the previous month is filled even though newer rows exist.
+func TestImportVMEnergyFillsPreviousMonthHole(t *testing.T) {
+	fake, srv := newFakeHA("tok")
+	defer srv.Close()
+	vm, vmSrv := newFakeVM()
+	defer vmSrv.Close()
+	h := newCostImporter(t, srv)
+	setupVMDevice(t, h, vmSrv.URL)
+	d := h.devices[0]
+	n0 := time.Date(2026, 11, 30, 22, 0, 0, 0, time.UTC)
+	n1, d0 := n0.Add(time.Hour), n0.Add(2*time.Hour)
+	seed(fake, d.energyID, "kWh", map[time.Time]float64{n0: 1, d0: 2})
+	vm.kwh[n1.Unix()] = 1
+	h.now = func() time.Time { return d0.Add(time.Hour) }
+	hc, err := h.connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	if err := h.importVMEnergy(context.Background(), hc, d, n0.AddDate(0, -1, 0), d0); err != nil {
+		t.Fatal(err)
+	}
+	checkSums(t, fake, d.energyID, map[time.Time]float64{n0: 1, n1: 2, d0: 3})
 }

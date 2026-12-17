@@ -236,92 +236,55 @@ func (hc *haConn) call(ctx context.Context, cmd map[string]any, out any) error {
 }
 
 type statRow struct {
-	Start int64    `json:"start"` // epoch milliseconds
-	Sum   *float64 `json:"sum"`
+	Start  int64    `json:"start"` // epoch milliseconds
+	Sum    *float64 `json:"sum"`
+	Change *float64 `json:"change"`
 }
 
-// lastStat returns the newest stored hour at or after from, if any.
-func (hc *haConn) lastStat(ctx context.Context, id, period string, from time.Time) (*statRow, error) {
-	var res map[string][]statRow
-	err := hc.call(ctx, map[string]any{
-		"type":          "recorder/statistics_during_period",
-		"start_time":    from.UTC().Format(time.RFC3339),
-		"statistic_ids": []string{id},
-		"period":        period,
-		"types":         []string{"sum"},
-	}, &res)
-	if err != nil {
-		return nil, err
-	}
-	rows := res[id]
-	for i := len(rows) - 1; i >= 0; i-- {
-		if rows[i].Sum != nil {
-			return &rows[i], nil
-		}
-	}
-	return nil, nil
+// point is one stored hour of a sum statistic: its running total and how much
+// that hour added to it.
+type point struct {
+	start    int64 // epoch milliseconds
+	sum, inc float64
 }
 
-// statSums returns the stored running total of each hour of a statistic from
-// `from` onward, keyed by hour start in epoch milliseconds. Unlike lastStat it
-// returns every row, so a backfill can anchor on the total just before the
-// first missing hour even when that hour has no row of its own.
-func (hc *haConn) statSums(ctx context.Context, id string, from time.Time) (map[int64]float64, error) {
+// history returns the stored hours of a statistic from `from` onward, oldest
+// first. Home Assistant computes each row's change against the previous stored
+// row, however old, so the total before the first row returned is always
+// sum - change and a rewrite never has to guess where to continue from.
+func (hc *haConn) history(ctx context.Context, id string, from time.Time) ([]point, error) {
 	var res map[string][]statRow
 	err := hc.call(ctx, map[string]any{
 		"type":          "recorder/statistics_during_period",
 		"start_time":    from.UTC().Format(time.RFC3339),
 		"statistic_ids": []string{id},
 		"period":        "hour",
-		"types":         []string{"sum"},
+		"types":         []string{"sum", "change"},
 	}, &res)
 	if err != nil {
 		return nil, err
 	}
-	out := map[int64]float64{}
+	var out []point
 	for _, r := range res[id] {
-		if r.Sum != nil {
-			out[r.Start] = *r.Sum
+		if r.Sum == nil {
+			continue
 		}
+		if r.Change == nil {
+			return nil, fmt.Errorf("Home Assistant returned no change for %s", id)
+		}
+		out = append(out, point{start: r.Start, sum: *r.Sum, inc: *r.Change})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].start < out[j].start })
 	return out, nil
 }
 
-// predecessorWindow bounds how far back anchorSum searches for the hour before
-// a backfill when the bounded sums map does not contain it. It matches the
-// maximum lookback, so a predecessor within any fetched window is found.
-const predecessorWindow = 31 * 24 * time.Hour
-
-// anchorSum returns the running total to anchor a rewrite at: the newest stored
-// hour at or before t, from the bounded sums map. When that map has no such
-// hour -- the predecessor is older than the lookback window -- it searches the
-// statistic's history, so the rewrite is not anchored at zero, which would drop
-// the stored total and show as negative use. It returns 0 only when the series
-// genuinely has no hour at or before t.
-func (hc *haConn) anchorSum(ctx context.Context, id string, sums map[int64]float64, t time.Time) (float64, error) {
-	if sum := sumAtOrBefore(sums, t); sum != 0 {
-		return sum, nil
+// increments indexes what each stored hour added to its total.
+func increments(rows []point) map[int64]float64 {
+	out := make(map[int64]float64, len(rows))
+	for _, p := range rows {
+		out[p.start] = p.inc
 	}
-	var res map[string][]statRow
-	err := hc.call(ctx, map[string]any{
-		"type":          "recorder/statistics_during_period",
-		"start_time":    t.Add(-predecessorWindow).UTC().Format(time.RFC3339),
-		"statistic_ids": []string{id},
-		"period":        "hour",
-		"types":         []string{"sum"},
-	}, &res)
-	if err != nil {
-		return 0, err
-	}
-	var best int64
-	var sum float64
-	found := false
-	for _, r := range res[id] {
-		if r.Start <= t.UnixMilli() && r.Sum != nil && (!found || r.Start > best) {
-			best, sum, found = r.Start, *r.Sum, true
-		}
-	}
-	return sum, nil // 0 when the series genuinely starts at or after t
+	return out
 }
 
 type importStat struct {
@@ -392,83 +355,50 @@ func readyPrefix(rs []Reading) []Reading {
 	return rs
 }
 
-// buildStats turns readings newer than lastStart into cumulative statistics
-// continuing from baseSum. Readings must be in ascending order.
-func buildStats(readings []Reading, lastStart time.Time, baseSum float64) []importStat {
-	var out []importStat
-	sum := baseSum
-	for _, r := range readings {
-		if !r.Start.After(lastStart) {
-			continue
-		}
-		sum += r.KWh
-		out = append(out, importStat{Start: r.Start.UTC().Format(time.RFC3339), State: sum, Sum: sum})
+// rewrite returns the rows to import so that the hours in set add what set says.
+// stored is the statistic's history, oldest first, reaching its newest row. A
+// hour in set with no stored row is inserted; a stored hour in set has its
+// increment replaced. Every stored hour not in set keeps its own increment, and
+// all rows from the earliest hour in set onward are written with the shifted
+// running total, so no stored row is left on an old baseline.
+func rewrite(stored []point, set map[int64]float64) []importStat {
+	if len(set) == 0 {
+		return nil
 	}
-	return out
-}
-
-// backfill records hours the utility published late: fetched hours whose
-// statistic row Home Assistant does not have, at or before the statistic's
-// newest stored hour. first is the earliest such hour, zero when there are
-// none; count is how many were imported.
-type backfill struct {
-	first time.Time
-	count int
-}
-
-// sumAtOrBefore returns the running total of a statistic at its newest stored
-// hour at or before t, from a map of stored hour totals. It anchors a backfill
-// rewrite: the first rewritten row continues from this total, so inserting
-// hours before the statistic's last hour keeps the total continuous. Hours with
-// no row contribute nothing, so a gap before t is simply skipped.
-func sumAtOrBefore(sums map[int64]float64, t time.Time) float64 {
-	var best int64
-	var sum float64
-	found := false
-	for s, v := range sums {
-		if s <= t.UnixMilli() && (!found || s > best) {
-			best, sum, found = s, v, true
-		}
+	starts := make([]int64, 0, len(stored)+len(set))
+	old := make(map[int64]point, len(stored))
+	for _, p := range stored {
+		old[p.start] = p
+		starts = append(starts, p.start)
 	}
-	return sum
-}
-
-// backfillStats rebuilds a statistic's rows after missing hours are inserted.
-// sums holds the stored running total of each hour Home Assistant already has;
-// inserted holds the kWh of each hour being added, whether published late or
-// simply new. Every hour from firstMissing through end that is in either map is
-// written: an inserted hour's sum continues from the previous row plus its own
-// kWh, and a stored hour's sum is shifted by the kWh inserted before it, so the
-// running total stays continuous and never drops. Hours in neither map are left
-// out and the total skips them.
-func backfillStats(anchor float64, firstMissing, end time.Time, sums, inserted map[int64]float64) []importStat {
-	lo, hi := firstMissing.UnixMilli(), end.UnixMilli()
-	starts := make([]int64, 0, len(sums)+len(inserted))
-	for s := range sums {
-		if s >= lo && s <= hi {
+	first := int64(math.MaxInt64)
+	for s := range set {
+		first = min(first, s)
+		if _, ok := old[s]; !ok {
 			starts = append(starts, s)
 		}
 	}
-	for s := range inserted {
-		if s >= lo && s <= hi {
-			if _, ok := sums[s]; !ok {
-				starts = append(starts, s)
-			}
-		}
-	}
 	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
+
+	var running, shift float64
+	if len(stored) > 0 {
+		running = stored[0].sum - stored[0].inc // the total before the history
+	}
 	var out []importStat
-	running := anchor   // total at the hour before firstMissing
-	shift := float64(0) // kWh inserted so far, shifting stored rows after it
 	for _, s := range starts {
-		if kwh, ok := inserted[s]; ok {
-			running += kwh
-			shift += kwh
-			out = append(out, importStat{Start: time.UnixMilli(s).UTC().Format(time.RFC3339), State: running, Sum: running})
-			continue
+		inc, changed := set[s]
+		if p, ok := old[s]; ok {
+			if changed {
+				shift += inc - p.inc
+			}
+			running = p.sum + shift
+		} else {
+			running += inc
+			shift += inc
 		}
-		running = sums[s] + shift
-		out = append(out, importStat{Start: time.UnixMilli(s).UTC().Format(time.RFC3339), State: running, Sum: running})
+		if s >= first {
+			out = append(out, importStat{Start: time.UnixMilli(s).UTC().Format(time.RFC3339), State: running, Sum: running})
+		}
 	}
 	return out
 }
@@ -493,21 +423,15 @@ func (h *haImporter) Import(ctx context.Context, u *Usage) (int, error) {
 	}
 	defer hc.close()
 
-	bf, err := h.importConsumption(ctx, hc, readings)
-	if err != nil {
-		return bf.count, err
-	}
-	if h.costID == "" {
-		return bf.count, nil
+	backfilled, err := h.importConsumption(ctx, hc, readings)
+	if err != nil || h.costID == "" {
+		return backfilled, err
 	}
 	loc, err := time.LoadLocation(u.Timezone)
 	if err != nil {
-		return bf.count, fmt.Errorf("timezone %q: %w", u.Timezone, err)
+		return backfilled, fmt.Errorf("timezone %q: %w", u.Timezone, err)
 	}
-	if err := h.importCost(ctx, hc, loc, readings, bf); err != nil {
-		return bf.count, err
-	}
-	return bf.count, nil
+	return backfilled, h.importCost(ctx, hc, loc, readings[0].Start)
 }
 
 // MonthToDate returns the kWh stored in Home Assistant for the local calendar
@@ -540,96 +464,63 @@ func (h *haImporter) MonthToDate(ctx context.Context, u *Usage, now time.Time) (
 
 // importConsumption adds the kWh hours Home Assistant doesn't have yet. Hours
 // the utility published late that fall before the newest stored hour are
-// backfilled: their rows are inserted and the stored rows after them rewritten
-// with shifted sums, so the running total stays continuous. It returns what it
-// backfilled so the cost statistics can be re-priced from the same hour.
-func (h *haImporter) importConsumption(ctx context.Context, hc *haConn, readings []Reading) (backfill, error) {
+// inserted and the stored rows after them shifted, so the running total stays
+// continuous. It returns how many such late hours it imported.
+func (h *haImporter) importConsumption(ctx context.Context, hc *haConn, readings []Reading) (int, error) {
 	meta, err := hc.metadata(ctx, h.statisticID)
 	if err != nil {
-		return backfill{}, fmt.Errorf("read statistic metadata: %w", err)
+		return 0, fmt.Errorf("read statistic metadata: %w", err)
 	}
 	if meta != nil && (meta.Unit != "kWh" || !meta.HasSum) {
-		return backfill{}, fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a kWh sum statistic. Use a different HA_STATISTIC_ID", h.statisticID, meta.Unit, meta.HasSum)
+		return 0, fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a kWh sum statistic. Use a different HA_STATISTIC_ID", h.statisticID, meta.Unit, meta.HasSum)
 	}
 
 	first := readings[0].Start
-	var lastStart time.Time // zero: nothing imported yet
-	var baseSum float64
-	last, err := hc.lastStat(ctx, h.statisticID, "hour", first.Add(-baselineSlack))
+	rows, err := hc.history(ctx, h.statisticID, first.Add(-baselineSlack))
 	if err != nil {
-		return backfill{}, fmt.Errorf("read existing statistics: %w", err)
+		return 0, fmt.Errorf("read existing statistics: %w", err)
 	}
-	// sums holds the stored running total of every hour Home Assistant already
-	// has near the window, so a fetched hour with no row can be told apart from
-	// one that is simply newer than the last stored hour, and a backfill can be
-	// anchored on the total just before the first missing hour.
-	var sums map[int64]float64
+	var lastStart time.Time // zero: nothing imported yet
 	switch {
-	case last != nil:
-		lastStart = time.UnixMilli(last.Start).UTC()
-		baseSum = *last.Sum
+	case len(rows) > 0:
+		lastStart = time.UnixMilli(rows[len(rows)-1].start).UTC()
 		if lastStart.Before(first.Add(-time.Hour)) {
 			log.Printf("home assistant: no readings for %s to %s; those hours stay missing",
 				lastStart.Add(time.Hour).Format(time.RFC3339), first.Format(time.RFC3339))
 		}
-		if sums, err = hc.statSums(ctx, h.statisticID, first.Add(-baselineSlack)); err != nil {
-			return backfill{}, fmt.Errorf("read existing statistics: %w", err)
-		}
 	case meta != nil:
 		// Registered, but nothing near the window. Importing from zero would
 		// make the running total drop and show as negative use.
-		return backfill{}, fmt.Errorf("%s has statistics older than the fetched window; raise LOOKBACK_DAYS to cover the gap, or set a new HA_STATISTIC_ID to start a separate series and keep the old one", h.statisticID)
+		return 0, fmt.Errorf("%s has statistics older than the fetched window; raise LOOKBACK_DAYS to cover the gap, or set a new HA_STATISTIC_ID to start a separate series and keep the old one", h.statisticID)
 	}
 
-	// A fetched hour at or before lastStart with no stored row was published
-	// late. Readings are ascending, so hours after lastStart are simply new.
-	var missing []Reading
+	// Only hours with no stored row are imported: an hour Home Assistant already
+	// has is never changed, even if the utility now reports another value.
+	have := increments(rows)
+	set := map[int64]float64{}
+	var late []time.Time
 	for _, r := range readings {
-		if r.Start.After(lastStart) {
-			break
+		if _, ok := have[r.Start.UnixMilli()]; ok {
+			continue
 		}
-		if _, ok := sums[r.Start.UnixMilli()]; !ok {
-			missing = append(missing, r)
-		}
-	}
-	if len(missing) == 0 {
-		stats := buildStats(readings, lastStart, baseSum)
-		if len(stats) == 0 {
-			log.Print("home assistant: already up to date")
-			return backfill{}, nil
-		}
-		if err := h.commitConsumption(ctx, hc, stats); err != nil {
-			return backfill{}, err
-		}
-		return backfill{}, nil
-	}
-
-	// Insert the missing hours and rewrite every stored row from the first one
-	// onward, so each row's sum is still the previous row's sum plus its own
-	// kWh. The anchor is the stored total at the hour before the first missing
-	// hour, which need not itself have a row.
-	m1 := missing[0].Start
-	end := lastStart
-	if newest := readings[len(readings)-1].Start; newest.After(end) {
-		end = newest
-	}
-	inserted := make(map[int64]float64, len(readings))
-	for _, r := range readings {
-		if _, ok := sums[r.Start.UnixMilli()]; !ok {
-			inserted[r.Start.UnixMilli()] = r.KWh
+		set[r.Start.UnixMilli()] = r.KWh
+		if !r.Start.After(lastStart) {
+			late = append(late, r.Start)
 		}
 	}
-	anchor, aerr := hc.anchorSum(ctx, h.statisticID, sums, m1.Add(-time.Hour))
-	if aerr != nil {
-		return backfill{}, fmt.Errorf("read %s predecessor: %w", h.statisticID, aerr)
+	stats := rewrite(rows, set)
+	if len(stats) == 0 {
+		log.Print("home assistant: already up to date")
+		return 0, nil
 	}
-	stats := backfillStats(anchor, m1, end, sums, inserted)
 	if err := h.commitConsumption(ctx, hc, stats); err != nil {
-		return backfill{}, err
+		return 0, err
 	}
-	log.Printf("home assistant: backfilled %d missing hours (%s to %s) into %s",
-		len(missing), m1.Format(time.RFC3339), missing[len(missing)-1].Start.Format(time.RFC3339), h.statisticID)
-	return backfill{first: m1, count: len(missing)}, nil
+	if len(late) > 0 {
+		log.Printf("home assistant: backfilled %d missing hours (%s to %s) into %s",
+			len(late), late[0].Format(time.RFC3339), late[len(late)-1].Format(time.RFC3339), h.statisticID)
+	}
+	return len(late), nil
 }
 
 // commitConsumption imports consumption rows and confirms the newest landed.
@@ -651,9 +542,10 @@ func (h *haImporter) commitConsumption(ctx context.Context, hc *haConn, stats []
 	return nil
 }
 
-// commit imports stats and waits for the recorder to commit the newest row.
-// Home Assistant only queues the write, so confirm the newest hour landed
-// before calling the import done.
+// commit imports stats and waits for the recorder to commit them. Home
+// Assistant only queues the write, so confirm every row landed before calling
+// the import done. Checking only the newest would miss an inserted zero-use
+// hour, which leaves the newest total unchanged.
 func (h *haImporter) commit(ctx context.Context, hc *haConn, metadata map[string]any, stats []importStat) error {
 	id := metadata["statistic_id"].(string)
 	if err := hc.call(ctx, map[string]any{
@@ -663,14 +555,16 @@ func (h *haImporter) commit(ctx context.Context, hc *haConn, metadata map[string
 	}, nil); err != nil {
 		return fmt.Errorf("import statistics: %w", err)
 	}
-	want := stats[len(stats)-1]
-	wantStart, _ := time.Parse(time.RFC3339, want.Start)
+	from, err := time.Parse(time.RFC3339, stats[0].Start)
+	if err != nil {
+		return err
+	}
 	for i := 0; ; i++ {
-		got, err := hc.lastStat(ctx, id, "hour", wantStart)
+		rows, err := hc.history(ctx, id, from)
 		if err != nil {
 			return fmt.Errorf("verify import: %w", err)
 		}
-		if got != nil && got.Start == wantStart.UnixMilli() && math.Abs(*got.Sum-want.Sum) < 1e-6 {
+		if landed(rows, stats) {
 			return nil
 		}
 		if i+1 >= h.readbackAttempts {
@@ -682,6 +576,25 @@ func (h *haImporter) commit(ctx context.Context, hc *haConn, metadata map[string
 		case <-time.After(h.readbackWait):
 		}
 	}
+}
+
+// landed reports whether every imported row is stored with its total.
+func landed(rows []point, stats []importStat) bool {
+	sums := make(map[int64]float64, len(rows))
+	for _, p := range rows {
+		sums[p.start] = p.sum
+	}
+	for _, st := range stats {
+		t, err := time.Parse(time.RFC3339, st.Start)
+		if err != nil {
+			return false
+		}
+		got, ok := sums[t.UnixMilli()]
+		if !ok || math.Abs(got-st.Sum) >= 1e-6 {
+			return false
+		}
+	}
+	return true
 }
 
 type changeRow struct {
@@ -717,69 +630,69 @@ type houseHour struct {
 	Start      time.Time // UTC
 	KWh        float64
 	EnergyCost float64 // dollars for this hour's kWh, before the service charge
-	Rate       float64 // blended dollars per kWh paid for this hour
+	Rate       float64 // blended dollars per kWh at the current prices
 	MonthFirst bool    // local midnight on the 1st
 }
 
-// houseHours prices every stored whole-house hour from the start of from's
-// calendar month. Tiers depend on the month's running total, so each hour is
-// priced from the stored consumption of its month.
-func (h *haImporter) houseHours(ctx context.Context, hc *haConn, loc *time.Location, from time.Time) ([]houseHour, error) {
-	from = from.In(loc)
-	monthStart := time.Date(from.Year(), from.Month(), 1, 0, 0, 0, 0, loc)
-	changes, err := hc.hourlyChanges(ctx, h.statisticID, monthStart)
-	if err != nil {
-		return nil, fmt.Errorf("read consumption statistics: %w", err)
+// charge is what the hour costs: its energy, plus the service charge on the
+// first hour of the billing month. A first import that starts mid-month gets
+// none for that part-month.
+func (hr houseHour) charge() float64 {
+	if hr.MonthFirst {
+		return hr.EnergyCost + serviceCharge()
 	}
-	starts := make([]int64, 0, len(changes))
-	for s := range changes {
-		starts = append(starts, s)
-	}
-	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
+	return hr.EnergyCost
+}
 
+// priceHours prices consumption rows, oldest first and starting at a month
+// boundary. Tiers depend on the month's running total, so each hour is priced
+// from the stored consumption of its month.
+func priceHours(loc *time.Location, rows []point) []houseHour {
 	var out []houseHour
-	var curMonth time.Month
+	var curMonth time.Time
 	var mtd float64
-	for _, s := range starts {
-		t := time.UnixMilli(s).In(loc)
-		if t.Month() != curMonth {
-			curMonth, mtd = t.Month(), 0
+	for _, p := range rows {
+		t := time.UnixMilli(p.start).In(loc)
+		if m := monthStart(t, loc); !m.Equal(curMonth) {
+			curMonth, mtd = m, 0
 		}
-		kwh := changes[s]
-		cost := energyCost(t.Month(), mtd, kwh)
+		cost := energyCost(t.Month(), mtd, p.inc)
 		rate := energyCost(t.Month(), mtd, 1) // next kWh's price, for an idle hour
-		if kwh > 0 {
-			rate = cost / kwh
-			mtd += kwh
+		if p.inc > 0 {
+			rate = cost / p.inc
+			mtd += p.inc
 		}
 		out = append(out, houseHour{
-			Start: t.UTC(), KWh: kwh, EnergyCost: cost, Rate: rate,
+			Start: t.UTC(), KWh: p.inc, EnergyCost: cost, Rate: rate,
 			MonthFirst: t.Day() == 1 && t.Hour() == 0,
 		})
 	}
-	return out, nil
+	return out
 }
 
-// costBase finds where a cost statistic's running total left off.
-func (h *haImporter) costBase(ctx context.Context, hc *haConn, id string, from time.Time, slack time.Duration) (meta *statMeta, lastStart time.Time, baseSum float64, err error) {
-	meta, err = hc.metadata(ctx, id)
+// monthStart is local midnight on the 1st of t's month.
+func monthStart(t time.Time, loc *time.Location) time.Time {
+	t = t.In(loc)
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
+}
+
+// costSeries returns the history of a cost statistic from `from` onward.
+func (h *haImporter) costSeries(ctx context.Context, hc *haConn, id string, from time.Time) ([]point, error) {
+	meta, err := hc.metadata(ctx, id)
 	if err != nil {
-		return nil, time.Time{}, 0, fmt.Errorf("read %s metadata: %w", id, err)
+		return nil, fmt.Errorf("read %s metadata: %w", id, err)
 	}
 	if meta != nil && (meta.Unit != costUnit || !meta.HasSum) {
-		return nil, time.Time{}, 0, fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a %s sum statistic. Use a different id", id, meta.Unit, meta.HasSum, costUnit)
+		return nil, fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a %s sum statistic. Use a different id", id, meta.Unit, meta.HasSum, costUnit)
 	}
-	last, err := hc.lastStat(ctx, id, "hour", from.Add(-slack))
+	rows, err := hc.history(ctx, id, from)
 	if err != nil {
-		return nil, time.Time{}, 0, fmt.Errorf("read existing %s statistics: %w", id, err)
+		return nil, fmt.Errorf("read existing %s statistics: %w", id, err)
 	}
-	switch {
-	case last != nil:
-		return meta, time.UnixMilli(last.Start).UTC(), *last.Sum, nil
-	case meta != nil:
-		return nil, time.Time{}, 0, fmt.Errorf("%s has statistics older than the fetched window; set a new id to start a separate series", id)
+	if len(rows) == 0 && meta != nil {
+		return nil, fmt.Errorf("%s has statistics older than the fetched window; set a new id to start a separate series", id)
 	}
-	return meta, time.Time{}, 0, nil
+	return rows, nil
 }
 
 func costMetadata(source, id, name string) map[string]any {
@@ -794,445 +707,205 @@ func costMetadata(source, id, name string) map[string]any {
 	}
 }
 
-// findCostGap returns the earliest fetched consumption hour at or before the
-// cost statistic's last row that has no cost row, or the zero time when the
-// cost statistic is in sync. A missing hour means a previous run committed a
-// consumption backfill but its cost re-pricing failed before committing, so the
-// retry must re-price from that hour to repair the statistic.
-func (h *haImporter) findCostGap(ctx context.Context, hc *haConn, readings []Reading, lastStart time.Time) (time.Time, error) {
-	if lastStart.IsZero() || len(readings) == 0 {
-		return time.Time{}, nil // no cost rows yet; the first import prices everything
+// costLookback is how far before the fetched window stored statistics are
+// reconciled. It covers a cost write that kept failing after its hours left the
+// window, and a device that was idle (an EV charger) for a long time.
+const costLookback = 31 * 24 * time.Hour
+
+// priceFloor is the earliest hour a cost statistic should cover: the month its
+// stored rows begin in, or the month of the fetched window when it has none.
+// Months before that were never priced.
+func priceFloor(loc *time.Location, rows []point, first time.Time) time.Time {
+	if len(rows) > 0 {
+		return monthStart(time.UnixMilli(rows[0].start), loc)
 	}
-	costSums, err := hc.statSums(ctx, h.costID, readings[0].Start.Add(-baselineSlack))
-	if err != nil {
-		return time.Time{}, fmt.Errorf("read existing %s statistics: %w", h.costID, err)
-	}
-	var repairFrom time.Time
-	for _, r := range readings {
-		if r.Start.After(lastStart) {
-			break
-		}
-		if _, ok := costSums[r.Start.UnixMilli()]; !ok {
-			if repairFrom.IsZero() || r.Start.Before(repairFrom) {
-				repairFrom = r.Start
-			}
-		}
-	}
-	return repairFrom, nil
+	return monthStart(first, loc)
 }
 
-// importCost prices the hours of the consumption statistic that the cost
-// statistics don't cover yet: the whole house first, then each device. When a
-// consumption hour was backfilled, the cost of that hour and of every later
-// hour changes (the backfilled kWh move the month's tier position), so the
-// cost rows from the backfilled hour onward are re-priced and rewritten.
-func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Location, readings []Reading, bf backfill) error {
-	first := readings[0].Start
-	_, lastStart, baseSum, err := h.costBase(ctx, hc, h.costID, first, baselineSlack)
+// importCost brings the cost statistics in line with the consumption statistic:
+// the whole house first, then each device. It works only from what Home
+// Assistant stores, so a run that failed part way is repaired by a later one.
+//
+// An hour with consumption but no cost row (new, backfilled, or left over from a
+// failed write) re-prices its billing month from that hour on, since it moves
+// the month's tier position. Other months keep the charges already recorded and
+// only have their running total shifted.
+func (h *haImporter) importCost(ctx context.Context, hc *haConn, loc *time.Location, first time.Time) error {
+	from := monthStart(first.Add(-costLookback), loc)
+	rows, err := hc.history(ctx, h.statisticID, from)
+	if err != nil {
+		return fmt.Errorf("read consumption statistics: %w", err)
+	}
+	stored, err := h.costSeries(ctx, hc, h.costID, from)
 	if err != nil {
 		return err
 	}
-
-	var hours []houseHour
-	var stats []importStat
-	var sum float64
-	deviceBf := bf
-	if bf.first.IsZero() {
-		// A previous run may have committed a consumption backfill but failed to
-		// re-price the cost statistic before its commit landed; the retry then
-		// sees no missing consumption row. Detect that interrupted repricing and
-		// repair it, so a failed cost write is recoverable without local state.
-		repairFrom, gerr := h.findCostGap(ctx, hc, readings, lastStart)
-		if gerr != nil {
-			return gerr
+	hours := priceHours(loc, rows)
+	have := increments(stored)
+	floor := priceFloor(loc, stored, first)
+	set := map[int64]float64{}
+	var dirty time.Time // the month being re-priced
+	for _, hr := range hours {
+		if hr.Start.Before(floor) {
+			continue
 		}
-		if !repairFrom.IsZero() {
-			// Device costs must re-price from the same boundary, or a device
-			// statistic that already has rows past the gap would keep its stale
-			// rows while the house cost is repaired.
-			deviceBf = backfill{first: repairFrom}
-			hours, sum, stats, err = h.repriceCost(ctx, hc, loc, repairFrom, lastStart, baseSum, first)
-			if err != nil {
-				return err
-			}
-		} else {
-			// Price from the start of the first unpriced hour's month so the tier
-			// position is right even when the window starts mid-month.
-			t0 := first
-			for _, r := range readings {
-				if r.Start.After(lastStart) {
-					t0 = r.Start
-					break
-				}
-			}
-			hours, err = h.houseHours(ctx, hc, loc, t0)
-			if err != nil {
-				return err
-			}
-			sum = baseSum
-			for _, hr := range hours {
-				if !hr.Start.After(lastStart) {
-					continue
-				}
-				cost := hr.EnergyCost
-				// The service charge goes on the first hour of the billing month. A
-				// first import that starts mid-month gets none for that part-month.
-				if hr.MonthFirst {
-					cost += serviceCharge()
-				}
-				sum += cost
-				stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
-			}
+		s, month := hr.Start.UnixMilli(), monthStart(hr.Start, loc)
+		old, ok := have[s]
+		if !ok {
+			dirty = month
 		}
-	} else {
-		hours, sum, stats, err = h.repriceCost(ctx, hc, loc, bf.first, lastStart, baseSum, first)
-		if err != nil {
-			return err
+		if month.Equal(dirty) && (!ok || math.Abs(old-hr.charge()) > 1e-9) {
+			set[s] = hr.charge()
 		}
 	}
-	if len(stats) > 0 {
+	if stats := rewrite(stored, set); len(stats) > 0 {
 		if err := h.commit(ctx, hc, costMetadata(h.source, h.costID, costStatisticName), stats); err != nil {
 			return err
 		}
-		log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), h.costID, sum)
+		log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), h.costID, stats[len(stats)-1].Sum)
+	}
+	if len(h.devices) == 0 {
+		return nil
 	}
 
-	// Device reconciliation derives each device's expected cost from the rates
-	// the house cost statistic actually charged, so read those stored sums once
-	// for all devices. Only needed when no whole-house boundary was already
-	// found: a device re-priced from the house's boundary needs no repair.
-	var houseSums map[int64]float64
-	if deviceBf.first.IsZero() && len(h.devices) > 0 {
-		houseSums, err = hc.statSums(ctx, h.costID, first.Add(-deviceCostSlack))
-		if err != nil {
-			return fmt.Errorf("read existing %s statistics: %w", h.costID, err)
-		}
+	charged, err := hc.history(ctx, h.costID, from)
+	if err != nil {
+		return fmt.Errorf("read existing %s statistics: %w", h.costID, err)
 	}
 	var errs []error
 	for _, d := range h.devices {
-		if err := h.importDeviceCost(ctx, hc, d, hours, first, deviceBf, houseSums); err != nil {
+		if err := h.importDeviceCost(ctx, hc, loc, d, hours, increments(charged), set, first); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", d.name, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// repriceCost rebuilds the house cost statistic after a consumption backfill at
-// firstMissing. The backfilled kWh move the month's tier position, so every
-// hour from firstMissing onward is re-priced and its row rewritten with the new
-// running total. When the cost statistic's last row is before the backfill it
-// has no rows there to rewrite; the hours between the two are then priced and
-// appended so the total still picks up their cost.
-func (h *haImporter) repriceCost(ctx context.Context, hc *haConn, loc *time.Location, firstMissing, lastStart time.Time, baseSum float64, first time.Time) ([]houseHour, float64, []importStat, error) {
-	if !lastStart.Before(firstMissing) {
-		// The cost statistic has rows at or after the backfill: rewrite them.
-		costSums, err := hc.statSums(ctx, h.costID, first.Add(-baselineSlack))
-		if err != nil {
-			return nil, 0, nil, fmt.Errorf("read existing %s statistics: %w", h.costID, err)
-		}
-		hours, err := h.houseHours(ctx, hc, loc, firstMissing)
-		if err != nil {
-			return nil, 0, nil, err
-		}
-		// Anchor on the stored total at the hour before the backfill, then add
-		// each re-priced hour's cost.
-		sum, aerr := hc.anchorSum(ctx, h.costID, costSums, firstMissing.Add(-time.Hour))
-		if aerr != nil {
-			return nil, 0, nil, fmt.Errorf("read %s predecessor: %w", h.costID, aerr)
-		}
-		var stats []importStat
-		for _, hr := range hours {
-			if hr.Start.Before(firstMissing) {
-				continue
-			}
-			cost := hr.EnergyCost
-			if hr.MonthFirst {
-				cost += serviceCharge()
-			}
-			sum += cost
-			stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
-		}
-		return hours, sum, stats, nil
-	}
-	// The cost statistic's last row is before the backfill. Price from the
-	// earlier of the two so the total picks up the cost of the consumption
-	// hours in between, and append every hour after the cost statistic's last.
-	priceFrom := firstMissing
-	if !lastStart.IsZero() {
-		priceFrom = lastStart
-	}
-	hours, err := h.houseHours(ctx, hc, loc, priceFrom)
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	sum := baseSum
-	var stats []importStat
-	for _, hr := range hours {
-		if !hr.Start.After(lastStart) {
-			continue
-		}
-		cost := hr.EnergyCost
-		if hr.MonthFirst {
-			cost += serviceCharge()
-		}
-		sum += cost
-		stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
-	}
-	return hours, sum, stats, nil
-}
-
-// deviceCostSlack is how far back to look for a device cost series' last
-// hour. A device can be idle (an EV charger) for a long time.
-const deviceCostSlack = 31 * 24 * time.Hour
-
-// reconcileDeviceCost returns the earliest hour at which a device's stored
-// cost statistic disagrees with the data it should reflect, or the zero time
-// when it is consistent. It compares each pair of consecutive stored rows:
-// the stored growth must equal the device's energy times the rate the house
-// cost statistic actually charged for every hour in between. Deriving the
-// rate from the stored house cost -- not the current pricing tables -- means
-// a rate change does not look like staleness: both statistics age together.
-// A mismatch means a re-pricing never landed (a failed device commit after
-// the house commit, or energy recovered after the cost passed the hour), so
-// the caller re-prices from the hour after the last consistent row.
-//
-// Spans are skipped when any hour in them cannot be priced from stored data
-// (no house cost row, an idle house hour, the month's first hour whose
-// stored charge includes the service charge): a missed repair is better than
-// a false one that rewrites history.
-func (h *haImporter) reconcileDeviceCost(hours []houseHour, changes map[int64]float64, lastStart time.Time, deviceSums, houseSums map[int64]float64) time.Time {
-	byStart := make(map[int64]houseHour, len(hours))
-	for _, hr := range hours {
-		byStart[hr.Start.UnixMilli()] = hr
-	}
-	var starts []int64
-	for s := range deviceSums {
-		if s <= lastStart.UnixMilli() {
-			starts = append(starts, s)
-		}
-	}
-	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
-	for i := 0; i+1 < len(starts); i++ {
-		h1, h2 := starts[i], starts[i+1]
-		expected := 0.0
-		ok := true
-		for t := h1 + 3600000; t <= h2; t += 3600000 {
-			hr, hasHour := byStart[t]
-			cost, hasCost := houseSums[t]
-			prev, hasPrev := houseSums[t-3600000]
-			if !hasHour || !hasCost || !hasPrev || hr.KWh <= 0 || hr.MonthFirst {
-				ok = false
-				break
-			}
-			expected += changes[t] * ((cost - prev) / hr.KWh)
-		}
-		if !ok {
-			continue
-		}
-		if stored := deviceSums[h2] - deviceSums[h1]; math.Abs(stored-expected) > 1e-6 {
-			return time.UnixMilli(h1 + 3600000).UTC()
-		}
-	}
-	return time.Time{}
-}
-
-// importDeviceCost prices a device's hourly kWh at the house's blended rate
-// for the same hour, so a device costs more once the house reaches a higher
-// tier. When a consumption hour was backfilled, the house's rate for that hour
-// and every later hour changes, so the device's cost rows from the backfilled
-// hour onward are re-priced and rewritten.
-func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, d deviceCost, hours []houseHour, first time.Time, bf backfill, houseSums map[int64]float64) error {
-	_, lastStart, baseSum, err := h.costBase(ctx, hc, d.costID, first, deviceCostSlack)
+// importDeviceCost prices a device's hourly kWh at the blended rate the house
+// cost statistic actually charged for the same hour, so a device costs more once
+// the house reaches a higher tier. Every stored hour is checked against that
+// rate, which repairs a failed device write and prices energy that arrived late.
+// The rate comes from stored charges, not today's tables, so a price change
+// never rewrites history. repriced holds the house hours changed by this run.
+func (h *haImporter) importDeviceCost(ctx context.Context, hc *haConn, loc *time.Location, d deviceCost, hours []houseHour, charged, repriced map[int64]float64, first time.Time) error {
+	from := monthStart(first.Add(-costLookback), loc)
+	stored, err := h.costSeries(ctx, hc, d.costID, from)
 	if err != nil {
 		return err
 	}
 	if len(hours) == 0 {
 		return nil
 	}
-	var changes map[int64]float64
+	source := d.source
 	if d.promql != "" {
-		if _, err := h.importVMEnergy(ctx, hc, d, hours[0].Start); err != nil {
+		if err := h.importVMEnergy(ctx, hc, d, from, monthStart(first, loc)); err != nil {
 			return err
 		}
-		// Price from the committed HA energy statistic, not the raw VM
-		// samples: an hour VictoriaMetrics has since dropped but Home
-		// Assistant still has must still be priced, or the rewrite below
-		// would skip it and leave its old cost row unreconciled.
-		if changes, err = hc.hourlyChanges(ctx, d.energyID, hours[0].Start); err != nil {
-			return fmt.Errorf("read %s statistics: %w", d.energyID, err)
-		}
-	} else if changes, err = hc.hourlyChanges(ctx, d.source, hours[0].Start); err != nil {
-		return fmt.Errorf("read %s statistics: %w", d.source, err)
+		// Price from the committed statistic, not the raw VM samples: Home
+		// Assistant still has hours VictoriaMetrics has since dropped.
+		source = d.energyID
 	}
-	if len(changes) == 0 {
+	energy, err := hc.hourlyChanges(ctx, source, from)
+	if err != nil {
+		return fmt.Errorf("read %s statistics: %w", source, err)
+	}
+	if len(energy) == 0 {
 		log.Printf("home assistant: no energy data for %s yet; skipping %s", d.name, d.costID)
 		return nil
 	}
-	costSums, err := hc.statSums(ctx, d.costID, first.Add(-deviceCostSlack))
-	if err != nil {
-		return fmt.Errorf("read existing %s statistics: %w", d.costID, err)
-	}
-	if bf.first.IsZero() && !lastStart.IsZero() {
-		// The house cost can be in sync while this device's statistic is not:
-		// a device commit that failed after the house commit landed, or energy
-		// recovered after the cost passed the hour, leaves rows the append
-		// branch below would skip. Re-price from the earliest inconsistent
-		// hour instead.
-		if boundary := h.reconcileDeviceCost(hours, changes, lastStart, costSums, houseSums); !boundary.IsZero() {
-			log.Printf("home assistant: %s cost statistic is stale; re-pricing from %s", d.name, boundary.Format(time.RFC3339))
-			bf = backfill{first: boundary}
+
+	have := increments(stored)
+	floor := priceFloor(loc, stored, first)
+	set := map[int64]float64{}
+	for _, hr := range hours {
+		s := hr.Start.UnixMilli()
+		kwh, hasEnergy := energy[s]
+		charge, hasCharge := charged[s]
+		if !hasEnergy || !hasCharge || hr.Start.Before(floor) {
+			continue // a stored row for this hour keeps what it added
+		}
+		old, ok := have[s]
+		_, changed := repriced[s]
+		// A stored hour can't be re-derived when the house used nothing, and its
+		// month's first hour includes a service charge that may since have
+		// changed, so leave both unless the house was just re-priced there.
+		if ok && !changed && (hr.MonthFirst || hr.KWh <= 0) {
+			continue
+		}
+		rate := hr.Rate
+		if hr.KWh > 0 {
+			if hr.MonthFirst {
+				charge -= serviceCharge()
+			}
+			rate = charge / hr.KWh
+		}
+		want := math.Max(kwh, 0) * rate
+		if !ok || math.Abs(old-want) > 1e-6 {
+			set[s] = want
 		}
 	}
-	var stats []importStat
-	var sum float64
-	if bf.first.IsZero() || lastStart.Before(bf.first) {
-		// No backfill, or this device's cost statistic is behind the backfill:
-		// append the hours after its last row at the (re-priced) rates.
-		sum = baseSum
-		for _, hr := range hours {
-			if !hr.Start.After(lastStart) {
-				continue
-			}
-			kwh, ok := changes[hr.Start.UnixMilli()]
-			if !ok {
-				continue // the device has no reading for this hour
-			}
-			if kwh > 0 {
-				sum += kwh * hr.Rate
-			}
-			stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
-		}
-	} else {
-		// This device's cost statistic has rows at or after the backfill: the
-		// house's tier moved, so re-price every hour from the backfill and
-		// rewrite those rows with the new running total.
-		var aerr error
-		sum, aerr = hc.anchorSum(ctx, d.costID, costSums, bf.first.Add(-time.Hour))
-		if aerr != nil {
-			return fmt.Errorf("read %s predecessor: %w", d.costID, aerr)
-		}
-		for _, hr := range hours {
-			if hr.Start.Before(bf.first) {
-				continue
-			}
-			kwh, ok := changes[hr.Start.UnixMilli()]
-			if !ok {
-				continue // the device has no reading for this hour
-			}
-			if kwh > 0 {
-				sum += kwh * hr.Rate
-			}
-			stats = append(stats, importStat{Start: hr.Start.Format(time.RFC3339), State: sum, Sum: sum})
-		}
-	}
+	stats := rewrite(stored, set)
 	if len(stats) == 0 {
 		return nil
 	}
 	if err := h.commit(ctx, hc, costMetadata(h.source, d.costID, d.title+" cost"), stats); err != nil {
 		return err
 	}
-	log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), d.costID, sum)
+	log.Printf("home assistant: imported %d hours to %s (running total $%.2f)", len(stats), d.costID, stats[len(stats)-1].Sum)
 	return nil
 }
 
-// importVMEnergy reads a device's hourly kWh from VictoriaMetrics from the hour
-// starting at from through the last complete hour, imports the hours Home
-// Assistant doesn't have yet as the device's energy statistic, and returns all
-// the hours read so they can be priced. A VM hour at or before the statistic's
-// last hour that has no row yet (it was missing when the statistic last ran,
-// say) is backfilled and the stored rows after it are rewritten with shifted
-// sums, the same as for the consumption statistic.
-func (h *haImporter) importVMEnergy(ctx context.Context, hc *haConn, d deviceCost, from time.Time) (map[int64]float64, error) {
+// importVMEnergy imports the hours of a device's energy that VictoriaMetrics has
+// and Home Assistant doesn't, from `from` (or the oldest stored row read, if that
+// is earlier) through the last complete hour. An hour that was
+// missing when the statistic last ran is inserted and the rows after it shifted.
+// history is how far back the stored statistic is read.
+func (h *haImporter) importVMEnergy(ctx context.Context, hc *haConn, d deviceCost, history, from time.Time) error {
 	if h.vm == nil {
-		return nil, errors.New("VM_URL is not set")
+		return errors.New("VM_URL is not set")
 	}
 	meta, err := hc.metadata(ctx, d.energyID)
 	if err != nil {
-		return nil, fmt.Errorf("read %s metadata: %w", d.energyID, err)
+		return fmt.Errorf("read %s metadata: %w", d.energyID, err)
 	}
 	if meta != nil && (meta.Unit != "kWh" || !meta.HasSum) {
-		return nil, fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a kWh sum statistic", d.energyID, meta.Unit, meta.HasSum)
+		return fmt.Errorf("%s already exists in Home Assistant with unit %q (has_sum=%v); it must be a kWh sum statistic", d.energyID, meta.Unit, meta.HasSum)
 	}
-	last, err := hc.lastStat(ctx, d.energyID, "hour", from.Add(-deviceCostSlack))
+	rows, err := hc.history(ctx, d.energyID, history)
 	if err != nil {
-		return nil, fmt.Errorf("read existing %s statistics: %w", d.energyID, err)
+		return fmt.Errorf("read existing %s statistics: %w", d.energyID, err)
 	}
-	var lastStart time.Time
-	var baseSum float64
-	var sums map[int64]float64
 	switch {
-	case last != nil:
-		lastStart, baseSum = time.UnixMilli(last.Start).UTC(), *last.Sum
-		if sums, err = hc.statSums(ctx, d.energyID, from.Add(-deviceCostSlack)); err != nil {
-			return nil, fmt.Errorf("read existing %s statistics: %w", d.energyID, err)
+	case len(rows) > 0:
+		// Look back over everything stored that was read, so a hole in an
+		// earlier month, or a series that fell behind, is filled too.
+		if oldest := time.UnixMilli(rows[0].start); oldest.Before(from) {
+			from = oldest
 		}
 	case meta != nil:
-		return nil, fmt.Errorf("%s has statistics older than the fetched window; set a new id to start a separate series", d.energyID)
+		return fmt.Errorf("%s has statistics older than the fetched window; set a new id to start a separate series", d.energyID)
 	}
 	newest := h.now().UTC().Truncate(time.Hour).Add(-time.Hour) // the last complete hour
-	kwh, err := h.vm.hourlyKWh(ctx, d.promql, from, newest)
+	kwh, err := h.vm.hourlyKWh(ctx, d.promql, from.UTC(), newest)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	// A VM hour at or before lastStart with no stored row was missing when the
-	// statistic last ran and has since appeared: backfill it and shift the
-	// stored rows after it, the same as for the consumption statistic.
-	var missing []int64
-	for s := range kwh {
-		if s <= lastStart.UnixMilli() {
-			if _, ok := sums[s]; !ok {
-				missing = append(missing, s)
-			}
+	have := increments(rows)
+	set := map[int64]float64{}
+	for s, v := range kwh {
+		if _, ok := have[s]; !ok {
+			set[s] = v
 		}
 	}
-	if len(missing) > 0 {
-		sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
-		m1 := time.UnixMilli(missing[0]).UTC()
-		end := lastStart
-		if newest.After(end) {
-			end = newest
-		}
-		inserted := make(map[int64]float64, len(kwh))
-		for s, v := range kwh {
-			if _, ok := sums[s]; !ok {
-				inserted[s] = v
-			}
-		}
-		anchor, aerr := hc.anchorSum(ctx, d.energyID, sums, m1.Add(-time.Hour))
-		if aerr != nil {
-			return nil, fmt.Errorf("read %s predecessor: %w", d.energyID, aerr)
-		}
-		stats := backfillStats(anchor, m1, end, sums, inserted)
-		if err := h.commitEnergy(ctx, hc, d, stats); err != nil {
-			return nil, err
-		}
-		log.Printf("home assistant: backfilled %d missing hours (%s to %s) into %s",
-			len(missing), m1.Format(time.RFC3339), time.UnixMilli(missing[len(missing)-1]).UTC().Format(time.RFC3339), d.energyID)
-		return kwh, nil
-	}
-	starts := make([]int64, 0, len(kwh))
-	for s := range kwh {
-		starts = append(starts, s)
-	}
-	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
-	var stats []importStat
-	sum := baseSum
-	for _, s := range starts {
-		t := time.UnixMilli(s).UTC()
-		if !t.After(lastStart) {
-			continue
-		}
-		sum += kwh[s]
-		stats = append(stats, importStat{Start: t.Format(time.RFC3339), State: sum, Sum: sum})
-	}
+	stats := rewrite(rows, set)
 	if len(stats) == 0 {
-		return kwh, nil
+		return nil
 	}
 	if err := h.commitEnergy(ctx, hc, d, stats); err != nil {
-		return nil, err
+		return err
 	}
-	log.Printf("home assistant: imported %d hours to %s (running total %.3f kWh)", len(stats), d.energyID, sum)
-	return kwh, nil
+	log.Printf("home assistant: imported %d hours to %s (running total %.3f kWh)", len(stats), d.energyID, stats[len(stats)-1].Sum)
+	return nil
 }
 
 // commitEnergy imports a device's energy rows and confirms the newest landed.
