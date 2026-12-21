@@ -40,6 +40,9 @@ var cache struct {
 	importErr string
 	// importedAt is when the last import succeeded.
 	importedAt time.Time
+	// haThrough is the end of the newest consumption hour confirmed in Home
+	// Assistant, even if a later step of that import failed.
+	haThrough time.Time
 
 	// backfilledHours is how many hours the last successful import backfilled:
 	// hours the utility published late that Home Assistant had no row for.
@@ -152,6 +155,8 @@ func cycle(ctx context.Context, scrape func() (*Usage, error), importer *haImpor
 	// Hours backfilled by an import that later failed are already stored, so the
 	// retry won't count them again: hold them until a cycle succeeds.
 	cache.pendingBackfilled += backfilled
+	// Likewise the kWh hours are stored before a cost step can fail.
+	cache.haThrough = importer.storedThrough
 	if err != nil {
 		cache.importErr = err.Error()
 		// The import may have stored hours before failing, so the month total

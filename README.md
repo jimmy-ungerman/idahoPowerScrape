@@ -44,7 +44,8 @@ IDAHO_POWER_USERNAME=you@example.com IDAHO_POWER_PASSWORD=... go run . once
 - `GET /health` — liveness; unauthenticated.
 - `GET /metrics` — Prometheus gauges: `idahopowerscrape_scrape_ok`, `idahopowerscrape_import_ok`, and
   `..._last_scrape_success_timestamp_seconds`, `..._last_import_success_timestamp_seconds`,
-  `..._data_through_timestamp_seconds`, `..._backfill_detected` (1 if the last successful import, or one
+  `..._data_through_timestamp_seconds` (the end of the newest hour fetched from Idaho Power), `..._ha_data_through_timestamp_seconds` (the end of the newest hour stored in
+  Home Assistant; see Missing data below), `..._backfill_detected` (1 if the last successful import, or one
   still being retried, filled in late hours; the count is `ha_backfilled_hours` on `/usage`), `..._month_to_date_ok` (0 when the month
   total is stale after a failed import or read), and `idahopowerscrape_month_to_date_kwh{month}`. Unauthenticated: only flags, timestamps and the month total, no readings or error text. Alert on these.
 - `GET /health/scrape` — fails if the last scrape or Home Assistant import errored, or the data is older than 6h15m. Requires the bearer token.
@@ -97,6 +98,20 @@ How it behaves:
   shifts. A cost write that failed is retried the same way, for up to 31 days before the fetched
   window. To be alerted when a gap fills, alert on `idahopowerscrape_backfill_detected == 1`.
   The count covers one import cycle and returns to 0 at the next successful one.
+- **Missing data.** Idaho Power being late is not a fault here. To be alerted only when it has published
+  hours that Home Assistant doesn't have, compare the two `through` gauges:
+
+  ```yaml
+  - alert: IdahoPowerDataMissing
+    expr: >-
+      idahopowerscrape_ha_data_through_timestamp_seconds > 0
+      and idahopowerscrape_data_through_timestamp_seconds > idahopowerscrape_ha_data_through_timestamp_seconds
+    for: 12h
+  ```
+
+  This includes an unpublished hour in the middle of the window that holds later hours back. It can't
+  fire before the first import after a restart, so alert on `idahopowerscrape_import_ok == 0` too, and
+  keep a slower alert on the age of `..._data_through_timestamp_seconds`.
 - **Safety checks.** The importer refuses an existing statistic that isn't a kWh sum, never
   follows redirects, and confirms every imported row is visible in Home Assistant before reporting
   success. `http://` URLs are only allowed for loopback hosts unless `HA_ALLOW_INSECURE=true`.

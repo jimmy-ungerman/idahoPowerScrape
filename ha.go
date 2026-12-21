@@ -73,6 +73,11 @@ type haImporter struct {
 	// recorder to commit what it accepted.
 	readbackAttempts int
 	readbackWait     time.Duration
+
+	// storedThrough is the end of the newest consumption hour Home Assistant
+	// held after the last Import that reached it. It is only reported, never
+	// used to decide what to import. Only the poll loop touches it.
+	storedThrough time.Time
 }
 
 func isLoopbackHost(host string) bool {
@@ -508,14 +513,21 @@ func (h *haImporter) importConsumption(ctx context.Context, hc *haConn, readings
 			late = append(late, r.Start)
 		}
 	}
+	through := lastStart
+	if last := readings[len(readings)-1].Start; last.After(through) {
+		through = last
+	}
+	through = through.Add(time.Hour)
 	stats := rewrite(rows, set)
 	if len(stats) == 0 {
+		h.storedThrough = through
 		log.Print("home assistant: already up to date")
 		return 0, nil
 	}
 	if err := h.commitConsumption(ctx, hc, stats); err != nil {
 		return 0, err
 	}
+	h.storedThrough = through
 	if len(late) > 0 {
 		log.Printf("home assistant: backfilled %d missing hours (%s to %s) into %s",
 			len(late), late[0].Format(time.RFC3339), late[len(late)-1].Format(time.RFC3339), h.statisticID)
